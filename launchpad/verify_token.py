@@ -197,12 +197,27 @@ def load(source: str) -> dict:
         return json.load(fh)
 
 
-def report_creator(creator: object) -> bool:
+def report_fee_share(fee_share: object) -> None:
+    """Print QUBIT's fee on the coin as the token page states it (feeShare). What pump.fun pays is an on-chain fact: a
+    shared coin's pump.fun creator is its fee sharing config, which lists the shares; a flat fee is a transfer in the launch."""
+    if not isinstance(fee_share, dict):
+        return
+    wallet, status = fee_share.get("wallet"), fee_share.get("status")
+    if status == "flat":
+        print(f"QUBIT fee   : a flat fee to {wallet}, paid in the launch transaction")
+    elif isinstance(fee_share.get("bps"), int):
+        print(f"QUBIT fee   : {fee_share['bps'] / 100:g}% of the creator fees to {wallet}, the rest to "
+              f"{fee_share.get('beneficiary')} ({status}); on an explorer, the coin's pump.fun creator is its fee sharing config")
+
+
+def report_creator(creator: object, fee_share: object = None) -> bool:
     """Print what the proof says about the creator rewards. False if it does not check out.
 
     A vault claim is checked here: its treasury must be the program address derived from its vault. That the coin's
-    pump.fun creator is the treasury is an on-chain fact to read on an explorer.
+    pump.fun creator is the treasury (or, on a coin that shares its fees, that the treasury holds the rest of the split)
+    is an on-chain fact to read on an explorer.
     """
+    report_fee_share(fee_share)
     if creator is None:
         return True
     if not isinstance(creator, dict):
@@ -236,7 +251,10 @@ def report_creator(creator: object) -> bool:
         return False
     print(f"Rewards     : fees locked in QUBIT Vault {vault}")
     print(f"Treasury    : {treasury} (the vault's program address, it has no private key)")
-    print("Check       : on an explorer, the coin's pump.fun creator must be this treasury")
+    if isinstance(fee_share, dict) and fee_share.get("bps"):
+        print("Check       : on an explorer, this treasury must hold the rest of the coin's fee sharing config")
+    else:
+        print("Check       : on an explorer, the coin's pump.fun creator must be this treasury")
     return True
 
 
@@ -312,7 +330,7 @@ def main(argv: list[str]) -> int:
         print(f"Launch      : {proof.get('launchSignature')} (must come after the seal transaction)")
     else:
         print(f"Sealed root : none, job {job['id']} is not in launchpad/seals.json")
-    creator_ok = report_creator(proof.get("creator"))
+    creator_ok = report_creator(proof.get("creator"), proof.get("feeShare"))
     launch_key_ok = report_launch_key(proof)
     if job.get("dryRun"):
         print("WARNING     : DRY RUN proof from a local simulator, not quantum hardware")

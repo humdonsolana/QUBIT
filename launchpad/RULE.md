@@ -81,28 +81,38 @@ compare with the launch memo.
 
 A coin trades against SOL by default, or against another token pump.fun
 accepts as a quote, such as USDC or an eligible pump.fun coin like QUBIT. On a
-custom pair the launcher can set a creator fee of up to 3%. A dev buy is
-available on SOL launches.
+custom pair the launcher can set a creator fee of up to 3%. Custom pairs
+launch with holder rewards. There is no dev buy: the launcher buys in a normal
+trade after the launch.
 
 ## Rewards
 
-On a SOL launch without a dev buy, creator rewards are shared: 90% go to the
-launcher and 10% to QUBIT. The split is set through pump.fun's fee sharing
-inside the launch transaction and locked in the same step, so nobody can change
-it afterwards, QUBIT included. Each launcher picks one of pump.fun's reward
-modes:
+QUBIT's fee rides in every launch transaction, so a coin cannot launch
+without it. Each launcher picks one of pump.fun's reward modes:
 
-- **Creator rewards** (default): the fees go to the launcher's wallet, minus
-  QUBIT's 10% on the launches above.
-- **Holder rewards**: the fees go to holders, with no split.
-- **Creator rewards in a QUBIT Vault** (optional, no split): the coin's pump.fun creator
-  is the treasury of the launcher's QUBIT Vault, a program address derived from
-  the seeds `"treasury"` and the vault address under the vault program
+- **Creator rewards** (default, SOL): the creator fees are shared, 90% to the
+  launcher's wallet and 10% to QUBIT. The split is set through pump.fun's fee
+  sharing inside the launch transaction and locked in the same step, so nobody
+  can change it afterwards, QUBIT included.
+- **Holder rewards** (SOL or a custom pair): the creator fees go to holders.
+  pump.fun makes such a coin's creator a program address, so its fees cannot
+  be split; the launch transaction pays QUBIT a flat fee instead (the API's
+  `/stats` gives it as `flatFeeLamports`).
+- **Creator rewards in a QUBIT Vault** (optional, SOL): the creator fees are
+  shared like creator rewards, 90% to the treasury of the launcher's QUBIT
+  Vault and 10% to QUBIT. The treasury is a program address derived from the
+  seeds `"treasury"` and the vault address under the vault program
   `3kQoxmBhrQztTBRVhqkGbMbUcpQpK64cbadrt2y9kbjX`. It has no private key. Anyone
-  can trigger fee collection, but the fees can only land in the vault, and
-  taking them out takes the vault's one-time hash-based key (`qubit send`).
+  can trigger fee collection, but the vault's part can only land in the vault,
+  and taking it out takes the vault's one-time hash-based key (`qubit send`).
+
+A launch too large to carry QUBIT's fee (a very long name and ticker) is
+refused; the launcher shortens them. Coins launched before these rules keep
+the terms they launched with: each coin's split is locked at launch.
 
 The launcher's wallet signs the launch transaction, so who launched each coin
 is on chain. For a vault coin, the proof names the vault and its treasury, and
 `verify_token.py` prints `fees locked in QUBIT Vault` only if the treasury
-matches. On an explorer, the coin's pump.fun creator must be that treasury.
+matches. On an explorer, the coin's pump.fun creator is its fee sharing
+config, and the treasury must hold the rest of the split (on vault coins
+launched before the split, the creator must be the treasury itself).
