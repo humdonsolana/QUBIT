@@ -20,6 +20,7 @@
 //   POST /fees/collect     unsigned transaction that collects a vault token's creator fees into its treasury (a vault token
 //                          that shares its fees: pays them out to the treasury and QUBIT)
 //   GET  /token/<mint>     proof of a launched token, its creator and its top holders
+//   GET  /launch-tx/<sig>  a launched token's launch transaction by its signature, as signed (base64), from an RPC with history
 //   GET  /tokens           launched tokens of this pool, newest first (?cursor=&limit=)
 //   GET  /stats            pool stock and sealed roots
 
@@ -122,6 +123,7 @@ const collects = new Map();
 const trees = new Map();
 const treasuries = new Map();
 const holderCache = new Map();
+const launchTxCache = new Map();
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -987,6 +989,21 @@ async function token(mint) {
   return { ...proof(slot), ...await holders(mint), ...feeShare };
 }
 
+// A launched token's launch transaction as the chain stores it, so a browser whose RPC has pruned it (publicnode keeps a
+// few days) can still check the launch key. The bytes prove themselves: the browser checks that the launcher's signature,
+// the launch signature, signs their message. Read through INDEX_RPC_URL (full history) when set; cached, as it never changes.
+async function launchTx(signature) {
+  if (launchTxCache.has(signature)) return launchTxCache.get(signature);
+  const slot = db.prepare("SELECT launch_sig FROM slots WHERE launch_sig = ? AND status = 'launched'").get(signature);
+  if (!slot) throw new HttpError(404, "no token launched here with this launch signature");
+  const tx = await rpc("getTransaction", [slot.launch_sig, { encoding: "base64", commitment: "confirmed", maxSupportedTransactionVersion: 0 }],
+    INDEX_RPC_URL || RPC_URL);
+  if (!tx) throw new HttpError(404, "the launch transaction is not available yet, try again shortly");
+  const value = { signature: slot.launch_sig, transaction: tx.transaction[0], err: tx.meta?.err ?? null };
+  launchTxCache.set(signature, value);
+  return value;
+}
+
 // Top ten holders ({owner, percent, curve}) and the number of accounts holding any of the token, cached HOLDERS_TTL_MS.
 // `curve` marks the pump.fun bonding curve or its PumpSwap pool, which hold the unsold supply rather than a person.
 async function holders(mint) {
@@ -1244,6 +1261,7 @@ const server = http.createServer(async (req, res) => {
     else if (req.method === "POST" && url.pathname === "/launch/confirm") out = await confirm(await readBody(req));
     else if (req.method === "POST" && url.pathname === "/fees/collect") out = await collectFees(await readBody(req), ip);
     else if (req.method === "GET" && url.pathname.startsWith("/token/")) out = await token(decodeURIComponent(url.pathname.slice(7)));
+    else if (req.method === "GET" && url.pathname.startsWith("/launch-tx/")) out = await launchTx(decodeURIComponent(url.pathname.slice(11)));
     else if (req.method === "GET" && url.pathname === "/tokens") out = tokens(url.searchParams);
     else if (req.method === "GET" && url.pathname === "/stats") out = stats();
     else throw new HttpError(404, "not found");
