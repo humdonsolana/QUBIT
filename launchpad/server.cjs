@@ -7,11 +7,18 @@
 // sealed jobs are served: their slices are fixed by a published SHA-256 Merkle
 // root, and every token's proof carries its slice's path to that root.
 //
-//   POST /launch/prepare   reserve a ready mint, build create_v2 (+ dev buy), sign it with the mint key; rewards
-//                          "creator" (fees to the launcher's wallet), "holders", or "vault" (the launcher's QUBIT
-//                          Vault treasury is the pump creator)
+//   POST /launch/reserve   reserve a ready mint for a launcher's wallet, so its launch key can sign the launch
+//   POST /launch/prepare   build create_v2 (+ dev buy) of the reserved mint (or of the next ready one) for the launcher's
+//                          wallet to sign first; launchKey: the launch key's signature (launchkey.cjs); rewards
+//                          "creator" (fees to the launcher's wallet), "holders", or "vault" (the launcher's QUBIT Vault
+//                          treasury is the pump creator); quote: SOL or another pair pump.fun accepts; with fee sharing
+//                          on, the QUBIT share of a "creator" or "vault" launch rides in it when it fits, or (a "creator"
+//                          launch, FEE_SHARE_SEPARATE) comes as feeShareTransaction
+//   POST /launch/submit    check the wallet-signed transaction against the prepared one, add the mint signature, send it;
+//                          a feeShareTransaction (signed with it) is checked too and sent once the launch confirms
 //   POST /launch/confirm   record a launch after checking it on-chain
-//   POST /fees/collect     unsigned transaction that collects a vault token's creator fees into its treasury
+//   POST /fees/collect     unsigned transaction that collects a vault token's creator fees into its treasury (a vault token
+//                          that shares its fees: pays them out to the treasury and QUBIT)
 //   GET  /token/<mint>     proof of a launched token, its creator and its top holders
 //   GET  /tokens           launched tokens of this pool, newest first (?cursor=&limit=)
 //   GET  /stats            pool stock and sealed roots
@@ -23,14 +30,22 @@ const http = require("node:http");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const {
-  ComputeBudgetProgram, Connection, Keypair, LAMPORTS_PER_SOL, PublicKey,
+  AddressLookupTableAccount, ComputeBudgetProgram, Connection, Keypair, LAMPORTS_PER_SOL, PublicKey,
   TransactionInstruction, TransactionMessage, VersionedTransaction,
 } = require("@solana/web3.js");
-const { NATIVE_MINT, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } = require("@solana/spl-token");
-const BN = require("bn.js");
 const {
-  OnlinePumpSdk, PUMP_SDK, ammCreatorVaultPda, bondingCurvePda, canonicalPumpPoolPda, creatorVaultPda, getBuyTokenAmountFromSolAmount,
+  NATIVE_MINT, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync,
+} = require("@solana/spl-token");
+const BN = require("bn.js");
+// The ed25519 and base58 that @solana/web3.js itself uses, pinned to its versions in package.json.
+const { ed25519 } = require("@noble/curves/ed25519");
+const bs58 = require("bs58");
+const {
+  OnlinePumpSdk, PUMP_FEE_PROGRAM_ID, PUMP_PROGRAM_ID, PUMP_SDK, ammCreatorVaultPda, bondingCurvePda, canonicalPumpPoolPda,
+  creatorVaultPda, feeSharingConfigPda, getBuyTokenAmountFromSolAmount, isLegacyQuoteMint,
 } = require("@pump-fun/pump-sdk");
+const launchKey = require("./launchkey.cjs");
+const ipfs = require("./ipfs.cjs");
 
 const PORT = Number(process.env.PORT || 8787);
 const DB_PATH = process.env.POOL_DB || path.join(__dirname, "..", "private", "launchpad", "pool.db");
@@ -47,8 +62,13 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "https://bornfromqubit.c
     : origin));
 const MICRO_LAMPORTS = Number(process.env.CU_PRICE || 1_000_000);
 const SUFFIX = "qbit";
-const RULE_URL = "github.com/humdonsolana/QUBIT/tree/main/launchpad";
 const MEMO_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+// Wallets (Phantom) may add assertion instructions of this program to a launch before signing it.
+const LIGHTHOUSE_PROGRAM_ID = new PublicKey("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95");
+const MAX_TX_BYTES = 1232;
+// Phantom adds its Lighthouse safety checks (about 62 bytes) only to transactions under 1170 bytes and warns on the
+// rest, so an unsigned launch never goes past this.
+const MAX_LAUNCH_TX_BYTES = 1150;
 // QUBIT Vault program (vault/crates/interface/src/lib.rs): an 80-byte vault account, and a treasury PDA that holds its funds.
 const VAULT_PROGRAM_ID = new PublicKey("3kQoxmBhrQztTBRVhqkGbMbUcpQpK64cbadrt2y9kbjX");
 const VAULT_LEN = 80;
@@ -63,14 +83,37 @@ const RESERVATION_MS = 10 * 60_000;
 const MAX_BODY_BYTES = 6 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_DEV_BUY_SOL = 50;
+const MAX_CREATOR_FEE_BPS = 300;
 const PREPARES_PER_HOUR = 10;
 const IMAGE_TYPES = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+// Fee sharing, off unless both are set: FEE_SHARE_BPS basis points (1 to 9999) of the creator fees of a "creator" or
+// "vault" launch go to FEE_SHARE_WALLET through the coin's pump.fun sharing config, and its one update locks the split.
+const FEE_SHARE = feeShareSetting(process.env.FEE_SHARE_BPS, process.env.FEE_SHARE_WALLET);
+// A launch too large to carry the split goes out without it, as before fee sharing, unless FEE_SHARE_SEPARATE=1 sends
+// the split as a second transaction (wallets preview that one before the coin exists, which can show a warning).
+const FEE_SHARE_SEPARATE = process.env.FEE_SHARE_SEPARATE === "1";
+// Vault launches share too only with FEE_SHARE_VAULT=1; otherwise they stay classic vault coins (treasury as creator).
+const FEE_SHARE_VAULT = process.env.FEE_SHARE_VAULT === "1";
+// Compute budget of a separate fee share transaction, which cannot be simulated before its coin exists (measured: about
+// 160k units on SOL, 220k on a token pair).
+const FEE_SHARE_COMPUTE_UNITS = 300_000;
+// What a separate fee share transaction pays rent for: the sharing config, and on a token pair the quote account of its
+// creator vault (170 bytes on Token-2022, 165 on SPL Token).
+const SHARING_CONFIG_LEN = 1024;
+const QUOTE_ACCOUNT_LEN = 170;
 
 const db = new DatabaseSync(DB_PATH);
 db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+// fee_share_status of a sharing launch: "locked" (the share rode in the launch, or its own transaction confirmed),
+// "pending" (sent after the launch confirms) or "failed". Added the first time sharing is on.
+if (FEE_SHARE && !db.prepare("PRAGMA table_info(slots)").all().some(({ name }) => name === "fee_share_status")) {
+  db.exec("ALTER TABLE slots ADD COLUMN fee_share_status TEXT");
+}
 const connection = new Connection(RPC_URL, "confirmed");
 const online = new OnlinePumpSdk(connection);
+const reserves = new Map();
 const prepares = new Map();
+const submits = new Map();
 const collects = new Map();
 const trees = new Map();
 const treasuries = new Map();
@@ -86,6 +129,28 @@ class HttpError extends Error {
 const sha256 = (data) => crypto.createHash("sha256").update(data).digest();
 const nowIso = () => new Date().toISOString();
 const originAllowed = (origin) => ALLOWED_ORIGINS.some((allowed) => (typeof allowed === "string" ? allowed === origin : allowed.test(origin)));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// FEE_SHARE from its two settings: null (off) while either is missing or the share is 0; a malformed one stops the server.
+function feeShareSetting(bps, wallet) {
+  const share = Number(bps || 0);
+  if (share === 0 || !wallet?.trim()) return null;
+  if (!Number.isInteger(share) || share < 1 || share > 9999) throw new Error("FEE_SHARE_BPS must be a whole number from 1 to 9999");
+  try {
+    return { bps: share, wallet: new PublicKey(wallet.trim()) };
+  } catch {
+    throw new Error("FEE_SHARE_WALLET must be a Solana address");
+  }
+}
+
+// Who holds the rest of a launch's fee split (all but FEE_SHARE.bps): the launcher's wallet on a "creator" launch, the
+// vault treasury on a "vault" one. Null while sharing is off, on holder rewards (no creator fees to share), and when that
+// holder would be the share wallet itself.
+function feeShareBeneficiary(launcher, rewards, treasury) {
+  if (!FEE_SHARE) return null;
+  const beneficiary = { creator: launcher, vault: FEE_SHARE_VAULT ? treasury : null }[rewards];
+  return beneficiary && !beneficiary.equals(FEE_SHARE.wallet) ? beneficiary : null;
+}
 
 // The treasury PDA of a vault address, derived the way the vault program does when it creates the vault.
 function treasuryOf(vault) {
@@ -159,12 +224,12 @@ function poolTree(jobId) {
 
 const merklePath = (tree, index) => tree.levels.slice(0, -1).map((level, i) => level[(index >> i) ^ 1].toString("hex"));
 
-function proofMemo(slot, job, root, withRule) {
-  const tag = job.dry_run
-    ? "QUBIT launchpad DRY RUN, local simulator, not quantum hardware."
-    : "QUBIT launchpad: mint derived from IBM quantum computer output.";
-  const facts = `job ${slot.job_id} ${job.backend}, slice ${slot.slice_index}, counter ${slot.counter}, sealed pool root ${root}`;
-  return `${tag} ${facts}${withRule ? `, rule ${RULE_URL}` : ""}`;
+// The pool root is not repeated here: the seal transaction carries it for this job, and confirm() finds the launch by
+// its "slice k, counter n". keyHash: the launch key's public key hash, in base58 to save bytes.
+function proofMemo(slot, job, keyHash = null) {
+  const key = keyHash ? `, key ${bs58.encode(keyHash)}` : "";
+  const facts = `job ${slot.job_id}, slice ${slot.slice_index}, counter ${slot.counter}${key}`;
+  return job.dry_run ? `QUBIT launchpad DRY RUN: ${facts}` : `QUBIT launchpad: ${facts}`;
 }
 
 function text(value, field, max, required = true) {
@@ -187,20 +252,66 @@ function parseLaunch(body) {
   } catch {
     throw new HttpError(400, "creator must be a Solana address");
   }
-  const devBuySol = Number(body.devBuySol ?? 0);
-  if (!Number.isFinite(devBuySol) || devBuySol < 0 || devBuySol > MAX_DEV_BUY_SOL) {
-    throw new HttpError(400, `devBuySol must be between 0 and ${MAX_DEV_BUY_SOL}`);
+  // The mint /launch/reserve gave this wallet; without it, prepare takes the next ready mint (launches without a launch key).
+  let mint = null;
+  if (body.mint !== undefined && body.mint !== null && body.mint !== "") {
+    try {
+      mint = new PublicKey(text(body.mint, "mint", 64));
+    } catch {
+      throw new HttpError(400, "mint must be a Solana address");
+    }
   }
+  let key = null;
+  if (body.launchKey !== undefined && body.launchKey !== null) {
+    const { publicKeyHash, signature } = body.launchKey;
+    if (!mint) throw new HttpError(400, "a launch key signs a reserved mint: reserve one with /launch/reserve first");
+    if (!/^[0-9a-f]{64}$/.test(publicKeyHash) || !/^[0-9a-f]{4288}$/.test(signature)) {
+      throw new HttpError(400, "launchKey must be { publicKeyHash: 64 lowercase hex digits, signature: 4288 lowercase hex digits }");
+    }
+    key = { publicKeyHash: Buffer.from(publicKeyHash, "hex"), signature: Buffer.from(signature, "hex") };
+  }
+  // The pair's quote mint; missing, WSOL or the zero key mean SOL (null).
+  let quote = null;
+  if (body.quote !== undefined && body.quote !== null && body.quote !== "") {
+    try {
+      quote = new PublicKey(text(body.quote, "quote", 64));
+    } catch {
+      throw new HttpError(400, "quote must be a token mint address");
+    }
+    if (isLegacyQuoteMint(quote)) quote = null;
+  }
+  // A SOL dev buy comes as devBuySol (or devBuy); a dev buy on another pair, in that token, as devBuy.
+  const devBuySol = Number(body.devBuySol ?? 0);
+  const devBuy = Number(body.devBuy ?? 0);
+  if (![devBuySol, devBuy].every((amount) => Number.isFinite(amount) && amount >= 0)) {
+    throw new HttpError(400, "devBuySol and devBuy must be amounts of 0 or more");
+  }
+  if (quote && devBuySol > 0) throw new HttpError(400, "devBuySol is for SOL launches; a dev buy on another pair is devBuy");
+  // Measured: create_v2 + buy_v2 on a token quote does not fit one v0 transaction with room left for the wallet.
+  if (quote && devBuy > 0) throw new HttpError(400, "dev buy does not fit one transaction with this pair; launch without a dev buy");
+  if (devBuySol > 0 && devBuy > 0) throw new HttpError(400, "give the SOL dev buy as devBuySol or devBuy, not both");
+  const solBuy = devBuySol || devBuy;
+  if (solBuy > MAX_DEV_BUY_SOL) throw new HttpError(400, `devBuySol must be between 0 and ${MAX_DEV_BUY_SOL}`);
+  const creatorFeeBps = Number(body.creatorFeeBps ?? 0);
+  if (!Number.isInteger(creatorFeeBps) || creatorFeeBps < 0 || creatorFeeBps > MAX_CREATOR_FEE_BPS) {
+    throw new HttpError(400, `creatorFeeBps must be a whole number from 0 to ${MAX_CREATOR_FEE_BPS}`);
+  }
+  if (creatorFeeBps > 0 && !quote) throw new HttpError(400, "creatorFeeBps can only be set on a custom pair; SOL pays the pump.fun fee schedule");
   if (!["creator", "holders", "vault"].includes(body.rewards)) throw new HttpError(400, 'rewards must be "creator", "holders" or "vault"');
+  if (body.rewards === "vault" && quote) throw new HttpError(400, "vault rewards need a SOL pair: vault fee collection is SOL only");
   const params = {
     creator,
+    mint,
+    launchKey: key,
+    quote,
+    creatorFeeBps,
     name: text(body.name, "name", 32),
     symbol: text(body.symbol, "symbol", 10),
     description: text(body.description, "description", 500, false),
     twitter: link(body.twitter, "twitter"),
     telegram: link(body.telegram, "telegram"),
     website: link(body.website, "website"),
-    devBuyLamports: Math.round(devBuySol * LAMPORTS_PER_SOL),
+    devBuyLamports: Math.round(solBuy * LAMPORTS_PER_SOL),
     rewards: body.rewards,
     vault: body.rewards === "vault" ? text(body.vault, "vault", 64) : null,
   };
@@ -209,20 +320,19 @@ function parseLaunch(body) {
   if (!match || !IMAGE_TYPES[match[1]]) throw new HttpError(400, "image must be a png, jpeg, gif or webp data URL");
   const image = Buffer.from(match[2], "base64");
   if (image.length > MAX_IMAGE_BYTES) throw new HttpError(400, "image is larger than 4 MB");
-  return { ...params, image, imageType: match[1] };
+  // Pinned to our own IPFS node and served from our domain, so the bytes must really be one of the four picture types.
+  const imageType = ipfs.imageType(image);
+  if (!imageType) throw new HttpError(400, "image must be a png, jpeg, gif or webp picture");
+  return { ...params, image, imageType };
 }
 
+// The coin's picture and metadata JSON, pinned to our own IPFS node (ipfs.cjs); pump.fun's upload endpoint is gone.
 async function uploadMetadata(p) {
-  const form = new FormData();
-  form.append("file", new Blob([p.image], { type: p.imageType }), `image.${IMAGE_TYPES[p.imageType]}`);
-  for (const key of ["name", "symbol", "description", "twitter", "telegram", "website"]) form.append(key, p[key]);
-  form.append("showName", "true");
-  const res = await fetch("https://pump.fun/api/ipfs", { method: "POST", body: form });
-  const body = await res.text();
-  if (!res.ok) throw new HttpError(502, `metadata upload failed: HTTP ${res.status}`);
-  const { metadataUri, metadata } = JSON.parse(body);
-  if (!metadataUri) throw new HttpError(502, "metadata upload returned no URI");
-  return { metadataUri, image: typeof metadata?.image === "string" ? metadata.image : null };
+  try {
+    return await ipfs.pinCoinMetadata(p);
+  } catch (error) {
+    throw new HttpError(502, `metadata upload failed: ${error.message}`);
+  }
 }
 
 function reserveSlot(creator) {
@@ -233,19 +343,116 @@ function reserveSlot(creator) {
   ).get(nowIso(), creator, SERVE_DRY ? 1 : 0);
 }
 
+// A mint for `creator` to launch: its launch key signs the launch before /launch/prepare builds it.
+function reserve(body, ip) {
+  throttle(reserves, ip, "mint reservations");
+  let creator;
+  try {
+    creator = new PublicKey(text(body.creator, "creator", 64));
+  } catch {
+    throw new HttpError(400, "creator must be a Solana address");
+  }
+  const slot = reserveSlot(creator.toBase58());
+  if (!slot) throw new HttpError(503, "no quantum mint is ready right now, try again in a few minutes");
+  slotSecrets(slot); // throws unless the bits derive the stored mint, before the mint is handed out
+  console.log(`reserved ${slot.mint} for ${slot.reserved_for} (slot ${slot.id})`);
+  return { mint: slot.mint, expiresAt: new Date(Date.parse(slot.reserved_at) + RESERVATION_MS).toISOString() };
+}
+
+// The slot of a mint /launch/reserve gave `creator`: 404 unless it is reserved for that wallet in this server's pool, 410
+// once the reservation has run out (the expiry sweep retires it).
+function reservedSlot(mint, creator) {
+  const slot = db.prepare("SELECT slots.* FROM slots JOIN jobs USING (job_id) WHERE slots.mint = ? AND jobs.dry_run = ?")
+    .get(mint.toBase58(), SERVE_DRY ? 1 : 0);
+  if (!["reserved", "retired"].includes(slot?.status) || slot.reserved_for !== creator.toBase58()) {
+    throw new HttpError(404, "this mint is not reserved for this wallet");
+  }
+  if (slot.status === "retired" || Date.parse(slot.reserved_at) + RESERVATION_MS <= Date.now()) {
+    throw new HttpError(410, "the reservation of this mint has expired, reserve a new one");
+  }
+  return slot;
+}
+
+// Checks the launch key's signature of this launch, records it and returns the key's public key hash (null without a
+// launch key). A WOTS+ key signs one digest only: once a mint holds a signature of one digest, a launch with another
+// digest or without a launch key is refused with 409, while the same digest may come again (a retried prepare). The image
+// is the uploaded one; a dry-run launch without one hashes as 32 zero bytes.
+function recordLaunchKey(slot, p) {
+  const refusal = new HttpError(409, "this mint already has a different launch signature");
+  if (!p.launchKey) {
+    if (slot.launch_digest) throw refusal;
+    return null;
+  }
+  const mint = new PublicKey(slot.mint).toBuffer();
+  const imageSha256 = p.image ? sha256(p.image) : Buffer.alloc(32);
+  let digest;
+  try {
+    digest = launchKey.launchDigest({ mint, launcher: p.creator.toBuffer(), name: p.name, symbol: p.symbol, imageSha256 });
+  } catch {
+    // launchkey.cjs refuses lone surrogates (TypeError) and names or symbols past 65535 bytes (RangeError).
+    throw new HttpError(400, "name and symbol must be valid text");
+  }
+  if (slot.launch_digest && slot.launch_digest !== digest.toString("hex")) throw refusal;
+  if (!launchKey.publicKeyHashFromSignature(mint, digest, p.launchKey.signature).equals(p.launchKey.publicKeyHash)) {
+    throw new HttpError(400, "launch key signature does not match");
+  }
+  const recorded = db.prepare(
+    "UPDATE slots SET launch_digest = ?, launch_key_hash = ?, launch_key_sig = ?, image_sha256 = ? " +
+    "WHERE id = ? AND (launch_digest IS NULL OR launch_digest = ?)",
+  ).run(digest.toString("hex"), p.launchKey.publicKeyHash.toString("hex"), p.launchKey.signature.toString("hex"),
+    imageSha256.toString("hex"), slot.id, digest.toString("hex"));
+  if (!recorded.changes) throw refusal;
+  return p.launchKey.publicKeyHash;
+}
+
+// The SDK's refusals of a quote mint (create_v2's admission rules). Any other error is ours or the RPC's.
+const QUOTE_REFUSALS = new Set([
+  "UnsupportedQuoteMintError", "CurveDepthExceededError", "QuoteBondingCurveNotEligibleError",
+  "QuoteCurveAwaitingMigrationError", "QuoteReservesOutOfRangeError", "QuotePoolNotFoundError",
+]);
+
+// The pair as the SDK resolves it (SOL, Global whitelist, QuoteControl list or pump coin), or null for SOL. Only a custom
+// pair (QuoteControl or pump coin) stores its own creator fee rate.
+async function resolveQuote(p) {
+  if (!p.quote) return null;
+  let quote;
+  try {
+    quote = await online.resolveQuoteMint(p.quote);
+  } catch (error) {
+    if (QUOTE_REFUSALS.has(error.name) || /^(Quote mint|Pool|Pump coin) /.test(error.message)) {
+      throw new HttpError(400, `pump.fun does not accept this quote: ${error.message}`);
+    }
+    throw error;
+  }
+  if (p.creatorFeeBps > 0 && quote.source !== "quoteControl" && quote.source !== "pumpCoin") {
+    throw new HttpError(400, "creatorFeeBps can only be set on a custom pair; this pair pays the pump.fun fee schedule");
+  }
+  return quote;
+}
+
 // treasury: the vault treasury that becomes the pump creator ("vault" rewards); otherwise the launcher wallet is the creator.
-async function buildTransaction({ p, uri, mintKeypair, memo, computeUnits, treasury }) {
+// quote: the resolved pair (resolveQuote), or null for SOL. feeShare: fee share instructions that ride in the launch.
+async function buildTransaction({ p, uri, mint, memo, computeUnits, treasury, quote, feeShare = [] }) {
   const [global, feeConfig, { value: table }] = await Promise.all([
     online.fetchGlobal(), online.fetchFeeConfig(), connection.getAddressLookupTable(PUMP_LOOKUP_TABLE),
   ]);
   if (!table?.isActive()) throw new HttpError(503, "pump.fun lookup table is unavailable");
   const base = {
-    global, mint: mintKeypair.publicKey, name: p.name, symbol: p.symbol, uri,
+    global, mint, name: p.name, symbol: p.symbol, uri,
     creator: treasury || p.creator, user: p.creator, mayhemMode: false, holderReward: p.rewards === "holders",
   };
   let instructions;
   try {
-    if (p.devBuyLamports > 0) {
+    if (quote) {
+      // createV2Instruction encodes any rate; refuse the ones create_v2 would (6077, 6078) up front, as the buy builders do.
+      if (p.creatorFeeBps > 0 && (!global.creatorFeeConfigurable || global.maxConfigurableCreatorFeeBps.ltn(p.creatorFeeBps))) {
+        throw new Error(`a creator fee of ${p.creatorFeeBps} bps is outside what pump.fun allows now`);
+      }
+      instructions = [await PUMP_SDK.createV2Instruction({
+        ...base, quoteMint: quote.mint, quoteTokenProgram: quote.quoteTokenProgram,
+        creatorFeeBps: new BN(p.creatorFeeBps), pumpQuote: quote.pumpQuote?.accounts,
+      })];
+    } else if (p.devBuyLamports > 0) {
       const solAmount = new BN(p.devBuyLamports);
       const amount = getBuyTokenAmountFromSolAmount({
         global, feeConfig, mintSupply: null, bondingCurve: null, amount: solAmount, quoteMint: NATIVE_MINT,
@@ -258,6 +465,14 @@ async function buildTransaction({ p, uri, mintKeypair, memo, computeUnits, treas
     throw new HttpError(400, `pump.fun refused these settings: ${error.message}`);
   }
   const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
+  // The quote mint stays a static key (create_v2's remaining account 0), readable without the table: in our copy of the
+  // table its entry is replaced by the table's own address, which no launch uses, so the compiler cannot pick it.
+  const lookup = quote
+    ? new AddressLookupTableAccount({
+      key: table.key,
+      state: { ...table.state, addresses: table.state.addresses.map((address) => (address.equals(quote.mint) ? table.key : address)) },
+    })
+    : table;
   const message = new TransactionMessage({
     payerKey: p.creator,
     recentBlockhash: blockhash,
@@ -265,23 +480,92 @@ async function buildTransaction({ p, uri, mintKeypair, memo, computeUnits, treas
       ComputeBudgetProgram.setComputeUnitLimit({ units: computeUnits }),
       ComputeBudgetProgram.setComputeUnitPrice({ microLamports: MICRO_LAMPORTS }),
       ...instructions,
+      ...feeShare,
       new TransactionInstruction({ programId: MEMO_PROGRAM_ID, keys: [], data: Buffer.from(memo, "utf8") }),
     ],
-  }).compileToV0Message([table]);
+  }).compileToV0Message([lookup]);
   return { tx: new VersionedTransaction(message), lastValidBlockHeight };
 }
 
-// action: what the wallet is asked to do, for the error messages ("launch" or "fee collection").
-async function simulate(tx, action = "launch") {
-  const { value } = await connection.simulateTransaction(tx, { sigVerify: false, replaceRecentBlockhash: true });
+// The instructions that give FEE_SHARE.bps of `mint`'s creator fees to FEE_SHARE.wallet and the rest to `beneficiary`
+// (feeShareBeneficiary), after the create (and dev buy): create_fee_sharing_config, which only the pump creator (the
+// launcher's wallet, also on a "vault" launch that shares) may pay for and which makes it the admin, then the one update
+// of the shares, which revokes the admin and so locks the split. A token pair's update needs the quote account of the
+// sharing config's creator vault. On their own after the launch (`separate`), a sweep goes first: creator fees that v3
+// trades left on the curve meanwhile block the config (6095 CreatorFeesNotSwept).
+async function feeShareInstructions({ launcher, beneficiary, mint, quote, separate }) {
+  const shares = {
+    authority: launcher, mint, currentShareholders: [launcher], bondingCurveComplete: false,
+    newShareholders: [{ address: beneficiary, shareBps: 10_000 - FEE_SHARE.bps }, { address: FEE_SHARE.wallet, shareBps: FEE_SHARE.bps }],
+  };
+  const sweep = separate
+    ? [await PUMP_SDK.sweepCreatorFeeInstruction({
+      payer: launcher, mint, creator: launcher, quoteMint: quote ? quote.mint : PublicKey.default, quoteTokenProgram: quote ? quote.quoteTokenProgram : TOKEN_PROGRAM_ID,
+    })]
+    : [];
+  const config = await PUMP_SDK.createFeeSharingConfig({ creator: launcher, mint, pool: null });
+  if (!quote) return [...sweep, config, await PUMP_SDK.updateFeeShares(shares)];
+  const vault = creatorVaultPda(feeSharingConfigPda(mint));
+  return [
+    ...sweep,
+    config,
+    createAssociatedTokenAccountIdempotentInstruction(
+      launcher, getAssociatedTokenAddressSync(quote.mint, vault, true, quote.quoteTokenProgram), vault, quote.mint, quote.quoteTokenProgram,
+    ),
+    await PUMP_SDK.updateFeeSharesV2({ ...shares, quoteMint: quote.mint, quoteTokenProgram: quote.quoteTokenProgram }),
+  ];
+}
+
+// The fee share of a "creator" launch as a transaction of its own (feeShareTransaction), for a launch too large to carry
+// it. The wallet signs it with the launch: same blockhash, so the two expire together.
+async function buildFeeShareTransaction({ launcher, mint, quote, blockhash }) {
+  const { value: table } = await connection.getAddressLookupTable(PUMP_LOOKUP_TABLE);
+  if (!table?.isActive()) throw new HttpError(503, "pump.fun lookup table is unavailable");
+  return new VersionedTransaction(new TransactionMessage({
+    payerKey: launcher,
+    recentBlockhash: blockhash,
+    instructions: [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: FEE_SHARE_COMPUTE_UNITS }),
+      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: MICRO_LAMPORTS }),
+      ...await feeShareInstructions({ launcher, beneficiary: launcher, mint, quote, separate: true }),
+    ],
+  }).compileToV0Message([table]));
+}
+
+// Lamports a separate fee share transaction spends: the rent of the sharing config (and of its creator vault's quote
+// account on a token pair), its signature fee and its priority fee.
+async function feeShareCost(quoted) {
+  const rents = await Promise.all([SHARING_CONFIG_LEN, ...(quoted ? [QUOTE_ACCOUNT_LEN] : [])]
+    .map((length) => connection.getMinimumBalanceForRentExemption(length)));
+  return rents.reduce((sum, rent) => sum + rent, 5000 + Math.ceil((FEE_SHARE_COMPUTE_UNITS * MICRO_LAMPORTS) / 1_000_000));
+}
+
+// Serialized length of a transaction; web3.js throws instead once the message alone passes 1232 bytes.
+function serializedSize(tx) {
+  try {
+    return tx.serialize().length;
+  } catch {
+    return Infinity;
+  }
+}
+
+// action: what the wallet is asked to do, for the error messages ("launch", "fee collection" or "fee share"). signed: every
+// signature is in place, so the simulation checks them and keeps the transaction's own blockhash. watch: accounts whose
+// state after the transaction comes back in `accounts`.
+async function simulate(tx, action = "launch", signed = false, watch = []) {
+  const config = signed ? { sigVerify: true } : { sigVerify: false, replaceRecentBlockhash: true };
+  const { value } = await connection.simulateTransaction(
+    tx, watch.length ? { ...config, accounts: { encoding: "base64", addresses: watch.map(String) } } : config,
+  );
   if (value.err) {
     const logs = (value.logs || []).join("\n");
+    if (value.err === "BlockhashNotFound") throw new HttpError(400, `the ${action} transaction expired before it was submitted, prepare it again`);
     if (/insufficient lamports|insufficient funds|no record of a prior credit/i.test(logs + JSON.stringify(value.err))) {
       throw new HttpError(400, `the ${action === "launch" ? "launcher" : "payer"} wallet does not have enough SOL for this ${action}`);
     }
     throw new HttpError(400, `${action} would fail: ${(value.logs || []).slice(-1)[0] || JSON.stringify(value.err)}`);
   }
-  return value.unitsConsumed;
+  return value;
 }
 
 // At most PREPARES_PER_HOUR calls per address per hour in `store`.
@@ -295,43 +579,298 @@ async function prepare(body, ip) {
   throttle(prepares, ip, "launch attempts");
 
   const p = parseLaunch(body);
-  // Checked before a slot is reserved, so a bad vault leaves the pool untouched.
+  // Checked before a slot is reserved, so a bad vault or quote leaves the pool untouched.
   const vault = p.rewards === "vault" ? await loadVault(p.vault) : null;
-  const slot = reserveSlot(p.creator.toBase58());
+  const quote = await resolveQuote(p);
+  const slot = p.mint ? reservedSlot(p.mint, p.creator) : reserveSlot(p.creator.toBase58());
   if (!slot) throw new HttpError(503, "no quantum mint is ready right now, try again in a few minutes");
-  let handedOut = false;
+  // A mint from /launch/reserve is already known to its launcher, so it stays reserved for them whatever happens here.
+  let handedOut = Boolean(p.mint);
   try {
     const job = db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(slot.job_id);
-    const mintKeypair = slotSecrets(slot);
+    const mint = slotSecrets(slot).publicKey;
     const { root } = poolTree(slot.job_id);
+    const keyHash = recordLaunchKey(slot, p);
     const { metadataUri: uri, image } = p.metadataUri ? { metadataUri: p.metadataUri, image: null } : await uploadMetadata(p);
-    const treasury = vault?.treasury;
-    let memo = proofMemo(slot, job, root, true);
-    let probe = await buildTransaction({ p, uri, mintKeypair, memo, computeUnits: 1_400_000, treasury });
-    if (probe.tx.serialize().length > 1232) {
-      memo = proofMemo(slot, job, root, false);
-      probe = await buildTransaction({ p, uri, mintKeypair, memo, computeUnits: 1_400_000, treasury });
-      if (probe.tx.serialize().length > 1232) throw new HttpError(400, "name, symbol and metadata link are too long for one transaction");
+    const launch = { p, uri, mint, memo: proofMemo(slot, job, keyHash), treasury: vault?.treasury, quote };
+    // The fee share rides in the launch, atomic with it, when both fit the wallet's size limit together (a SOL launch
+    // without a dev buy). A "vault" launch that carries it has the launcher's wallet as pump creator until the sharing
+    // config takes over in the same transaction, with the treasury holding the rest of the split. Too large together, a
+    // "creator" launch goes without the split, or with it in a transaction of its own (FEE_SHARE_SEPARATE) sent once the
+    // launch confirms; a "vault" launch goes as before, its treasury the pump creator.
+    const beneficiary = feeShareBeneficiary(p.creator, p.rewards, vault?.treasury);
+    const feeShare = beneficiary ? await feeShareInstructions({ launcher: p.creator, beneficiary, mint, quote, separate: false }) : [];
+    const shared = { ...launch, treasury: undefined, feeShare };
+    let probe = await buildTransaction({ ...(feeShare.length > 0 ? shared : launch), computeUnits: 1_400_000 });
+    const tooLarge = feeShare.length > 0 && serializedSize(probe.tx) > MAX_LAUNCH_TX_BYTES;
+    const separate = tooLarge && FEE_SHARE_SEPARATE && p.rewards === "creator";
+    if (tooLarge) probe = await buildTransaction({ ...launch, computeUnits: 1_400_000 });
+    if (serializedSize(probe.tx) > MAX_LAUNCH_TX_BYTES) {
+      throw new HttpError(400, "this name and ticker make the launch too large for wallet safety checks; use a shorter name or ticker");
     }
-    const units = await simulate(probe.tx);
-    const built = await buildTransaction({ p, uri, mintKeypair, memo, computeUnits: Math.ceil(units * 1.25), treasury });
-    built.tx.sign([mintKeypair]);
-    db.prepare("UPDATE slots SET name = ?, symbol = ?, rewards = ?, vault = ?, uri = ?, image = ? WHERE id = ?")
-      .run(p.name, p.symbol, p.rewards, vault ? vault.vault.toBase58() : null, uri, image, slot.id);
+    const { unitsConsumed: units } = await simulate(probe.tx);
+    // Unsigned: the wallet signs first (and may add Lighthouse assertions), then /launch/submit adds the mint's signature.
+    const built = await buildTransaction({ ...(feeShare.length > 0 && !tooLarge ? shared : launch), computeUnits: Math.ceil(units * 1.25) });
+    const transaction = Buffer.from(built.tx.serialize()).toString("base64");
+    const feeShareTransaction = separate
+      ? Buffer.from((await buildFeeShareTransaction({ launcher: p.creator, mint, quote, blockhash: built.tx.message.recentBlockhash }))
+        .serialize()).toString("base64")
+      : null;
+    db.prepare("UPDATE slots SET name = ?, symbol = ?, rewards = ?, vault = ?, uri = ?, image = ?, quote = ?, prepared_tx = ? WHERE id = ?")
+      .run(p.name, p.symbol, p.rewards, vault ? vault.vault.toBase58() : null, uri, image, quote ? quote.mint.toBase58() : null, transaction, slot.id);
     handedOut = true;
-    console.log(`prepared ${slot.mint} for ${p.creator.toBase58()} (slot ${slot.id}, ${p.rewards} rewards)`);
+    console.log(`prepared ${slot.mint} for ${p.creator.toBase58()} (slot ${slot.id}, ${p.rewards} rewards, quote ${quote ? quote.mint.toBase58() : "SOL"})`);
     return {
       mint: slot.mint,
-      transaction: Buffer.from(built.tx.serialize()).toString("base64"),
+      transaction,
       lastValidBlockHeight: built.lastValidBlockHeight,
       expiresAt: new Date(Date.parse(slot.reserved_at) + RESERVATION_MS).toISOString(),
       rewards: p.rewards,
+      quote: quote ? quote.mint.toBase58() : null,
       proof: { job: slot.job_id, slice: slot.slice_index, root, dryRun: Boolean(job.dry_run) },
+      ...(feeShareTransaction && { feeShareTransaction }),
+      ...(FEE_SHARE && { feeShareBps: feeShare.length > 0 && (!tooLarge || separate) ? FEE_SHARE.bps : 0 }),
     };
   } finally {
     // Nothing left the server: the mint is still unknown to anyone, so it can be offered again.
     if (!handedOut) db.prepare("UPDATE slots SET status = 'ready', reserved_at = NULL, reserved_for = NULL WHERE id = ?").run(slot.id);
   }
+}
+
+// A base64 version 0 transaction of at most 1232 bytes.
+function readTransaction(value) {
+  const raw = typeof value === "string" && value.length <= 2 * MAX_TX_BYTES && /^[A-Za-z0-9+/]+={0,2}$/.test(value)
+    ? Buffer.from(value, "base64")
+    : null;
+  if (!raw || raw.length > MAX_TX_BYTES) throw new HttpError(400, "transaction must be a base64 transaction of at most 1232 bytes");
+  let tx;
+  try {
+    tx = VersionedTransaction.deserialize(raw);
+  } catch {
+    throw new HttpError(400, "transaction does not decode");
+  }
+  if (tx.version !== 0) throw new HttpError(400, "transaction must be a version 0 transaction");
+  return tx;
+}
+
+const sameInstruction = (a, b) => a.programId.equals(b.programId) && a.data.equals(b.data) && a.keys.length === b.keys.length &&
+  a.keys.every((key, i) => key.pubkey.equals(b.keys[i].pubkey) && key.isSigner === b.keys[i].isSigner && key.isWritable === b.keys[i].isWritable);
+
+// Why the wallet-signed `submitted` transaction is not the `prepared` launch, or null when it is. The wallet may only add
+// Lighthouse assertions that leave the mint alone, and add or change compute budget instructions; every other
+// instruction must match in order, down to each account's signer and writable flags (set per message, so a Lighthouse
+// instruction that lists the mint at all lists it as a signer). `tables`: the lookup tables of the prepared launch.
+// A fee share transaction (`what` "fee share") is checked the same way, except that only the wallet signs it.
+// Whether a Lighthouse instruction the wallet added could use the mint's signature; null when it cannot. A transaction's
+// signer and writable flags belong to the account, not the instruction, so the mint (a signer of the launch) shows as
+// signer and writable in every instruction that lists it, even a read-only check (Phantom's checks now read the new
+// mint). What matters is how Lighthouse uses it. Lighthouse (immutable on mainnet: no upgrade authority) reads its first
+// data byte as the instruction: MemoryWrite (0) takes a payer that signs and pays and a writable memory account, then
+// copies account 4 into memory; MemoryClose (1) takes a payer and a memory account; the assertions (2 to 17) only read
+// their accounts and call nothing that could use a signature.
+function lighthouseMintProblem(ix, mint) {
+  const at = ix.keys.flatMap(({ pubkey }, i) => (pubkey.equals(mint) ? [i] : []));
+  if (at.length === 0) return null;
+  const kind = ix.data.length > 0 ? ix.data[0] : -1;
+  if (kind >= 2 && kind <= 17) return null;
+  if (kind === 0 && at.every((i) => i === 4)) return null;
+  return kind === 0 || kind === 1
+    ? "a Lighthouse memory instruction uses the mint as its payer or memory account"
+    : "an unknown Lighthouse instruction lists the mint";
+}
+
+function submissionProblem({ prepared, submitted, tables, payer, mint, what = "launch" }) {
+  const message = submitted.message;
+  if (!message.staticAccountKeys[0]?.equals(payer)) return "the fee payer is not the wallet this mint is reserved for";
+  if (message.recentBlockhash !== prepared.message.recentBlockhash) return "the blockhash is not the one of the prepared transaction";
+  if (what !== "launch") {
+    if (message.header.numRequiredSignatures !== 1) return "the transaction must need exactly one signature, the wallet's";
+  } else if (message.header.numRequiredSignatures !== 2 || !message.staticAccountKeys[1]?.equals(mint)) {
+    return "the transaction must need exactly two signatures, the wallet's and the mint's";
+  }
+  const known = new Set(prepared.message.addressTableLookups.map(({ accountKey }) => accountKey.toBase58()));
+  if (message.addressTableLookups.some(({ accountKey }) => !known.has(accountKey.toBase58()))) {
+    return `the transaction loads accounts from a lookup table the ${what} does not use`;
+  }
+  let instructions;
+  try {
+    instructions = TransactionMessage.decompile(message, { addressLookupTableAccounts: tables }).instructions;
+  } catch {
+    return "the transaction refers to accounts it does not contain";
+  }
+  const isBudget = (ix) => ix.programId.equals(ComputeBudgetProgram.programId);
+  const launch = TransactionMessage.decompile(prepared.message, { addressLookupTableAccounts: tables }).instructions.filter((ix) => !isBudget(ix));
+  const kept = [];
+  for (const ix of instructions) {
+    if (isBudget(ix)) {
+      if (ix.keys.length) return "a compute budget instruction lists accounts";
+    } else if (ix.programId.equals(LIGHTHOUSE_PROGRAM_ID)) {
+      const problem = lighthouseMintProblem(ix, mint);
+      if (problem) return problem;
+    } else if (!launch.some((ours) => ours.programId.equals(ix.programId))) {
+      return `the transaction adds an instruction for program ${ix.programId.toBase58()}; only Lighthouse and compute budget instructions may be added`;
+    } else kept.push(ix);
+  }
+  if (kept.length !== launch.length) return `the transaction adds or leaves out ${what} instructions`;
+  const changed = kept.findIndex((ix, i) => !sameInstruction(ix, launch[i]));
+  return changed < 0 ? null : `${what} instruction ${changed + 1} differs from the prepared transaction`;
+}
+
+// Whether signature 0, the fee payer's (the wallet's), signs exactly this message.
+function walletSigned(tx) {
+  try {
+    return ed25519.verify(tx.signatures[0], tx.message.serialize(), tx.message.staticAccountKeys[0].toBytes(), { zip215: false });
+  } catch {
+    return false;
+  }
+}
+
+// The launch the wallet signed: checked against the prepared transaction, then signed by the mint, simulated with every
+// signature checked and sent. A dry-run server only simulates and returns the logs.
+async function submit(body, ip) {
+  throttle(submits, ip, "launch submissions");
+  let mint;
+  try {
+    mint = new PublicKey(String(body.mint));
+  } catch {
+    throw new HttpError(400, "mint must be a Solana address");
+  }
+  const slot = db.prepare("SELECT slots.* FROM slots JOIN jobs USING (job_id) WHERE slots.mint = ? AND jobs.dry_run = ?")
+    .get(mint.toBase58(), SERVE_DRY ? 1 : 0);
+  if (!slot) throw new HttpError(404, "unknown mint");
+  if (slot.status === "retired" || (slot.status === "reserved" && Date.parse(slot.reserved_at) + RESERVATION_MS <= Date.now())) {
+    throw new HttpError(410, "the reservation of this mint has expired, prepare the launch again");
+  }
+  if (slot.status !== "reserved" || !slot.prepared_tx) throw new HttpError(400, `mint is ${slot.status}, not a prepared launch`);
+  const tx = readTransaction(body.transaction);
+  const prepared = VersionedTransaction.deserialize(Buffer.from(slot.prepared_tx, "base64"));
+  const tables = await Promise.all(prepared.message.addressTableLookups.map(async ({ accountKey }) => {
+    const { value } = await connection.getAddressLookupTable(accountKey);
+    if (!value) throw new HttpError(503, `lookup table ${accountKey.toBase58()} is unavailable`);
+    return value;
+  }));
+  const problem = submissionProblem({ prepared, submitted: tx, tables, payer: new PublicKey(slot.reserved_for), mint });
+  if (problem) throw new HttpError(400, problem);
+  if (!walletSigned(tx)) throw new HttpError(400, "the wallet signature is missing or does not sign this transaction");
+  const share = await checkedFeeShare(slot, prepared, tables, body.feeShareTransaction);
+  tx.sign([slotSecrets(slot)]);
+  const { logs, accounts } = await simulate(tx, "launch", true, share?.tx ? [slot.reserved_for] : []);
+  if (share?.tx && (accounts?.[0]?.lamports ?? 0) < await feeShareCost(share.quoted)) {
+    throw new HttpError(400, "the launcher wallet would not have enough SOL left for the fee share transaction after this launch");
+  }
+  if (SERVE_DRY) return { logs };
+  const signature = bs58.encode(tx.signatures[0]);
+  if (share) db.prepare("UPDATE slots SET fee_share_status = ? WHERE id = ?").run(share.tx ? "pending" : "locked", slot.id);
+  await connection.sendRawTransaction(tx.serialize(), { skipPreflight: true });
+  console.log(`submitted ${slot.mint} for ${slot.reserved_for} in ${signature}`);
+  watchLaunch(slot.id, signature).catch((error) => console.error(`watching ${signature}:`, error.message));
+  if (!share?.tx) return { signature };
+  sendFeeShare(slot, signature, share.tx).catch((error) => console.error(`FEE SHARE FAILED for ${slot.mint}:`, error.message));
+  return { signature, feeShareSignature: bs58.encode(share.tx.signatures[0]) };
+}
+
+// The fee share a launch carries while sharing is on: { tx: null } when the prepared launch holds it (submissionProblem
+// has checked it with the rest of the launch); for a "creator" launch prepared without it under FEE_SHARE_SEPARATE, the
+// request's feeShareTransaction, signed by the wallet and checked like the launch against a rebuild of the prepared one:
+// { tx, quoted }; otherwise null.
+async function checkedFeeShare(slot, prepared, tables, value) {
+  if (!FEE_SHARE) return null;
+  const launcher = new PublicKey(slot.reserved_for);
+  const launch = TransactionMessage.decompile(prepared.message, { addressLookupTableAccounts: tables }).instructions;
+  if (launch.some((ix) => ix.programId.equals(PUMP_FEE_PROGRAM_ID))) return { tx: null };
+  // Prepared without the split: it did not fit, or nothing is shared (holder rewards, the share wallet's own launch).
+  if (!FEE_SHARE_SEPARATE || !feeShareBeneficiary(launcher, slot.rewards)) return null;
+  if (value === undefined || value === null) {
+    throw new HttpError(400, "this launch needs the feeShareTransaction of /launch/prepare, signed by the wallet with it; prepare it again");
+  }
+  let submitted;
+  try {
+    submitted = readTransaction(value);
+  } catch (error) {
+    throw new HttpError(400, `feeShareTransaction: ${error.message}`);
+  }
+  const mint = new PublicKey(slot.mint);
+  const quote = slot.quote ? { mint: new PublicKey(slot.quote), quoteTokenProgram: await online.fetchQuoteTokenProgram(new PublicKey(slot.quote)) } : null;
+  const expected = await buildFeeShareTransaction({ launcher, mint, quote, blockhash: prepared.message.recentBlockhash });
+  const problem = submissionProblem({ prepared: expected, submitted, tables, payer: launcher, mint, what: "fee share" });
+  if (problem) throw new HttpError(400, `feeShareTransaction: ${problem}`);
+  if (!walletSigned(submitted)) throw new HttpError(400, "the wallet signature is missing or does not sign the feeShareTransaction");
+  return { tx: submitted, quoted: Boolean(quote) };
+}
+
+// Sends a launch's own fee share transaction once the launch has confirmed (the sharing config needs the coin), re-sending
+// it until it confirms or its blockhash, the launch's, runs out. fee_share_status keeps the outcome; a coin that ends up
+// without its share is logged as FEE SHARE FAILED.
+async function sendFeeShare(slot, launchSignature, feeTx) {
+  const signature = bs58.encode(feeTx.signatures[0]);
+  const statusOf = async (sig, history = false) => (await connection.getSignatureStatuses([sig], { searchTransactionHistory: history })).value[0];
+  const landed = (status) => status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized";
+  const expired = async () => !(await connection.isBlockhashValid(feeTx.message.recentBlockhash, { commitment: "confirmed" })).value;
+  try {
+    for (;;) {
+      const launch = await statusOf(launchSignature);
+      if (landed(launch)) break;
+      if (launch?.err) return; // no coin, nothing to share; the expiry sweep returns the mint to stock
+      if (await expired()) {
+        // A launch processed in its last valid block still confirms after its blockhash has expired, and so would be
+        // left without its share.
+        await sleep(5000);
+        if (landed(await statusOf(launchSignature, true))) throw new Error("the launch confirmed only as its blockhash expired");
+        return;
+      }
+      await sleep(400);
+    }
+    await simulate(feeTx, "fee share", true);
+    const raw = feeTx.serialize();
+    for (;;) {
+      await connection.sendRawTransaction(raw, { skipPreflight: true }).catch(() => {});
+      await sleep(2000);
+      const fee = await statusOf(signature);
+      if (fee?.err) throw new Error(`it failed on-chain: ${JSON.stringify(fee.err)}`);
+      if (landed(fee)) break;
+      if (await expired()) {
+        await sleep(5000);
+        if (landed(await statusOf(signature, true))) break;
+        throw new Error("its blockhash expired before it landed");
+      }
+    }
+    db.prepare("UPDATE slots SET fee_share_status = 'locked' WHERE id = ?").run(slot.id);
+    console.log(`fee share of ${slot.mint} locked in ${signature}`);
+  } catch (error) {
+    console.error(`FEE SHARE FAILED for ${slot.mint} (launch ${launchSignature}, fee share ${signature}): ${error.message}`);
+    db.prepare("UPDATE slots SET fee_share_status = 'failed' WHERE id = ?").run(slot.id);
+  }
+}
+
+// Lists a submitted launch as soon as it confirms, instead of waiting for /launch/confirm or the expiry sweep.
+async function watchLaunch(id, signature) {
+  for (let i = 0; i < 45; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const status = (await connection.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0];
+    if (status?.err) return;
+    if (status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized") {
+      const tx = await connection.getTransaction(signature, { maxSupportedTransactionVersion: 0, commitment: "confirmed" });
+      const launchedAt = tx?.blockTime ? new Date(tx.blockTime * 1000).toISOString() : nowIso();
+      if (db.prepare("SELECT status FROM slots WHERE id = ?").get(id)?.status === "reserved") markLaunched(id, signature, launchedAt);
+      return;
+    }
+  }
+}
+
+// Why a fetched transaction is not the on-chain launch of this slot, or null when it is: a successful transaction paid by
+// the launcher, signed by the mint, creating the coin on pump.fun, with this slot's proof in its memo.
+function launchProblem(slot, tx) {
+  if (tx.meta?.err) return "the transaction failed on-chain";
+  const keys = tx.transaction.message.staticAccountKeys.map(String);
+  const signers = keys.slice(0, tx.transaction.message.header.numRequiredSignatures);
+  const logs = (tx.meta?.logMessages || []).join("\n");
+  if (keys[0] !== slot.reserved_for) return "its fee payer is not the launcher";
+  if (!signers.includes(slot.mint)) return "the mint did not sign it";
+  if (!logs.includes(`Program ${PUMP_PROGRAM_ID.toBase58()} invoke`) || !logs.includes("Instruction: CreateV2")) {
+    return "it does not create a pump.fun coin";
+  }
+  if (!logs.includes(`slice ${slot.slice_index}, counter ${slot.counter}`)) return "its memo does not carry this slot's proof";
+  return null;
 }
 
 async function confirm(body) {
@@ -348,17 +887,23 @@ async function confirm(body) {
   const signature = text(body.signature, "signature", 120);
   const tx = await connection.getTransaction(signature, { maxSupportedTransactionVersion: 0, commitment: "confirmed" });
   if (!tx) throw new HttpError(404, "transaction not found yet, try again in a few seconds");
-  if (tx.meta?.err) throw new HttpError(400, "the launch transaction failed on-chain");
-  const keys = tx.transaction.message.staticAccountKeys.map(String);
-  const signers = keys.slice(0, tx.transaction.message.header.numRequiredSignatures);
-  const logs = (tx.meta?.logMessages || []).join("\n");
-  if (!signers.includes(mint) || !logs.includes(`slice ${slot.slice_index}, counter ${slot.counter}`)) {
-    throw new HttpError(400, "transaction is not the launch of this mint");
-  }
+  const problem = launchProblem(slot, tx);
+  if (problem) throw new HttpError(400, `transaction is not the launch of this mint: ${problem}`);
   const account = await connection.getAccountInfo(new PublicKey(mint), "confirmed");
   if (!account?.owner.equals(TOKEN_2022_PROGRAM_ID)) throw new HttpError(400, "mint does not exist on-chain");
   markLaunched(slot.id, signature, new Date(tx.blockTime * 1000).toISOString());
   return proof(db.prepare("SELECT * FROM slots WHERE id = ?").get(slot.id));
+}
+
+// Clears a reservation and everything the launcher sent for it; the slot's bits, counter and mint stay as ground.
+function returnToStock(id, from) {
+  const done = db.prepare(
+    "UPDATE slots SET status = 'ready', reserved_at = NULL, reserved_for = NULL, name = NULL, symbol = NULL, rewards = NULL, " +
+    "vault = NULL, uri = NULL, image = NULL, quote = NULL, prepared_tx = NULL, launch_digest = NULL, launch_key_hash = NULL, " +
+    "launch_key_sig = NULL, image_sha256 = NULL WHERE id = ? AND status = ?",
+  ).run(id, from).changes;
+  if (done && FEE_SHARE) db.prepare("UPDATE slots SET fee_share_status = NULL WHERE id = ?").run(id);
+  if (done) console.log(`returned unused reservation ${id} to stock`);
 }
 
 function markLaunched(id, signature, launchedAt) {
@@ -372,11 +917,16 @@ function proof(slot) {
   const tree = poolTree(slot.job_id);
   const vault = slot.rewards === "vault" ? slot.vault : null;
   return {
-    mint: slot.mint, name: slot.name, symbol: slot.symbol,
+    mint: slot.mint, name: slot.name, symbol: slot.symbol, quote: slot.quote ?? null,
     launchSignature: slot.launch_sig, launchedAt: slot.launched_at,
     creator: {
       rewards: slot.rewards ?? null, wallet: slot.reserved_for, vault, treasury: vault ? treasuryOf(vault).toBase58() : null,
     },
+    // The one-time WOTS+ key (launchkey.cjs) that signed the digest of mint, launcher, name, symbol and image; null for
+    // coins launched without one.
+    launchKey: slot.launch_key_hash
+      ? { publicKeyHash: slot.launch_key_hash, signature: slot.launch_key_sig, imageSha256: slot.image_sha256, digest: slot.launch_digest }
+      : null,
     job: { id: job.job_id, backend: job.backend, shots: job.shots, dryRun: Boolean(job.dry_run) },
     slice: slot.slice_index,
     bitstrings: JSON.parse(slot.bitstrings),
@@ -394,7 +944,17 @@ function proof(slot) {
 async function token(mint) {
   const slot = db.prepare("SELECT * FROM slots WHERE mint = ? AND status = 'launched'").get(mint);
   if (!slot) throw new HttpError(404, "no launched token with this mint");
-  return { ...proof(slot), ...await holders(mint) };
+  // While sharing is on, feeShare: the QUBIT share this launch carries (fee_share_status) and the beneficiary that holds the
+  // rest of the split (the vault treasury of a "vault" launch, else the launcher's wallet), or null for one that shares nothing.
+  const feeShare = FEE_SHARE && {
+    feeShare: slot.fee_share_status
+      ? {
+        wallet: FEE_SHARE.wallet.toBase58(), bps: FEE_SHARE.bps, status: slot.fee_share_status,
+        beneficiary: slot.rewards === "vault" ? treasuryOf(slot.vault).toBase58() : slot.reserved_for,
+      }
+      : null,
+  };
+  return { ...proof(slot), ...await holders(mint), ...feeShare };
 }
 
 // Top ten holders ({owner, percent, curve}) and the number of accounts holding any of the token, cached HOLDERS_TTL_MS.
@@ -470,7 +1030,7 @@ function tokens(params) {
   }
   return {
     tokens: page.map((r) => ({
-      mint: r.mint, name: r.name, symbol: r.symbol, image: r.image ?? null, uri: r.uri ?? null,
+      mint: r.mint, name: r.name, symbol: r.symbol, quote: r.quote ?? null, image: r.image ?? null, uri: r.uri ?? null,
       launchedAt: r.launched_at, launchSignature: r.launch_sig, creator: r.reserved_for,
       rewards: r.rewards ?? null, vault: r.vault ?? null, slice: r.slice_index,
       job: { id: r.job_id, backend: r.backend, shots: r.shots, dryRun: Boolean(r.dry_run) },
@@ -491,6 +1051,9 @@ async function collectInstructions(mint, creator, payer) {
   let pending = 0n;
   if (curveInfo) {
     const curve = PUMP_SDK.decodeBondingCurve(curveInfo);
+    // A vault token that shares its fees has its sharing config as pump creator: a distribution pays the treasury its part
+    // and QUBIT its own (sweeps first, as the SDK builds it).
+    if (curve.creator.equals(feeSharingConfigPda(mint))) return (await online.buildDistributeCreatorFeesInstructions(mint, { payer })).instructions;
     if (!curve.creator.equals(creator)) throw new HttpError(409, "the creator of this token on pump.fun is not its vault treasury");
     if (!curve.quoteMint.equals(PublicKey.default)) throw new HttpError(409, "this token is not quoted in SOL");
     const bucket = BigInt(curve.creatorFee.toString());
@@ -544,7 +1107,7 @@ async function collectFees(body, ip) {
     }).compileToV0Message();
     return { tx: new VersionedTransaction(message), lastValidBlockHeight };
   };
-  const units = await simulate((await build(1_400_000)).tx, "fee collection");
+  const { unitsConsumed: units } = await simulate((await build(1_400_000)).tx, "fee collection");
   const { tx, lastValidBlockHeight } = await build(Math.ceil(units * 1.25));
   if (tx.serialize().length > 1232) throw new HttpError(400, "the fee collection does not fit one transaction");
   console.log(`fee collection for ${mint.toBase58()} by ${payer.toBase58()}`);
@@ -560,22 +1123,49 @@ function stats() {
     "SELECT job_id AS job, backend, shots, merkle_root AS root, sealed_utc AS sealedAt FROM jobs " +
     "WHERE dry_run = ? AND merkle_root IS NOT NULL ORDER BY sealed_utc",
   ).all(SERVE_DRY ? 1 : 0);
-  return { pool: SERVE_DRY ? "dry-run" : "ibm", ...Object.fromEntries(rows.map((r) => [r.status, r.count])), seals };
+  return {
+    pool: SERVE_DRY ? "dry-run" : "ibm", ...Object.fromEntries(rows.map((r) => [r.status, r.count])), seals,
+    // submit: prepare leaves the mint unsigned for /launch/submit; quote: prepare takes a pair other than SOL;
+    // launchKey: /launch/reserve, then prepare takes the mint and its launch key signature; feeShare: "creator" launches
+    // share their creator fees with QUBIT (prepare may return a feeShareTransaction for the wallet to sign too);
+    // vaultFeeShare: so do "vault" launches that fit one transaction with the split, their treasury its main shareholder.
+    features: ["submit", "quote", "launchKey", ...(FEE_SHARE ? ["feeShare"] : []), ...(FEE_SHARE && FEE_SHARE_VAULT ? ["vaultFeeShare"] : [])],
+  };
 }
 
 async function expireReservations() {
   const stale = db.prepare("SELECT * FROM slots WHERE status = 'reserved' AND reserved_at < ?")
     .all(new Date(Date.now() - RESERVATION_MS).toISOString());
   for (const slot of stale) {
-    const mint = new PublicKey(slot.mint);
-    if (await connection.getAccountInfo(mint, "confirmed")) {
-      const sigs = await connection.getSignaturesForAddress(mint, { limit: 1000 });
-      const first = sigs[sigs.length - 1];
-      markLaunched(slot.id, first?.signature || null, first?.blockTime ? new Date(first.blockTime * 1000).toISOString() : nowIso());
-    } else {
-      db.prepare("UPDATE slots SET status = 'retired' WHERE id = ? AND status = 'reserved'").run(slot.id);
-      console.log(`retired unused reservation ${slot.id}`);
+    try {
+      const mint = new PublicKey(slot.mint);
+      if (await connection.getAccountInfo(mint, "confirmed")) {
+        // Only a verified launch is recorded; anything else stays reserved and is reported every sweep.
+        const signature = await firstSuccessfulSignature(mint);
+        const tx = signature && await connection.getTransaction(signature, { maxSupportedTransactionVersion: 0, commitment: "confirmed" });
+        const problem = !signature ? "no successful transaction touches the mint" : !tx ? "transaction not found" : launchProblem(slot, tx);
+        if (problem) console.error(`LAUNCH RECORD UNVERIFIED for slot ${slot.id} (${slot.mint}), ${signature}: ${problem}`);
+        else markLaunched(slot.id, signature, new Date(tx.blockTime * 1000).toISOString());
+      } else {
+        // The mint key never left this server and any signed launch has long expired, so the mint goes back to stock.
+        returnToStock(slot.id, "reserved");
+      }
+    } catch (error) {
+      console.error(`expiry sweep of slot ${slot.id}:`, error.message);
     }
+  }
+}
+
+// The oldest successful transaction that touches a mint, which for a launched mint is its launch. A traded coin can
+// have more signatures than one page holds, so this pages back to the first.
+async function firstSuccessfulSignature(mint) {
+  let before;
+  let first = null;
+  for (;;) {
+    const page = await connection.getSignaturesForAddress(mint, { before, limit: 1000 }, "confirmed");
+    first = page.filter((entry) => !entry.err).pop()?.signature ?? first;
+    if (page.length < 1000) return first;
+    before = page[page.length - 1].signature;
   }
 }
 
@@ -615,7 +1205,9 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   try {
     let out;
-    if (req.method === "POST" && url.pathname === "/launch/prepare") out = await prepare(await readBody(req), ip);
+    if (req.method === "POST" && url.pathname === "/launch/reserve") out = reserve(await readBody(req), ip);
+    else if (req.method === "POST" && url.pathname === "/launch/prepare") out = await prepare(await readBody(req), ip);
+    else if (req.method === "POST" && url.pathname === "/launch/submit") out = await submit(await readBody(req), ip);
     else if (req.method === "POST" && url.pathname === "/launch/confirm") out = await confirm(await readBody(req));
     else if (req.method === "POST" && url.pathname === "/fees/collect") out = await collectFees(await readBody(req), ip);
     else if (req.method === "GET" && url.pathname.startsWith("/token/")) out = await token(decodeURIComponent(url.pathname.slice(7)));
@@ -627,12 +1219,20 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     const status = error instanceof HttpError ? error.status : 500;
     if (status === 500) console.error(error);
+    else if (req.method === "POST" && status !== 429 && /^\/(launch|fees)\//.test(url.pathname)) {
+      console.log(`rejected ${url.pathname} from ${ip}: ${status} ${error.message}`);
+    }
     res.writeHead(status, headers);
     res.end(JSON.stringify({ error: status === 500 ? "internal error" : error.message }));
   }
 });
 
-server.listen(PORT, "127.0.0.1", () => {
-  console.log(`QUBIT launchpad API on 127.0.0.1:${PORT} (${SERVE_DRY ? "DRY-RUN pool, test only" : "IBM pool"})`);
-});
-setInterval(() => expireReservations().catch((error) => console.error("expiry sweep:", error.message)), 60_000);
+if (require.main === module) {
+  server.listen(PORT, "127.0.0.1", () => {
+    console.log(`QUBIT launchpad API on 127.0.0.1:${PORT} (${SERVE_DRY ? "DRY-RUN pool, test only" : "IBM pool"})`);
+  });
+  setInterval(() => expireReservations().catch((error) => console.error("expiry sweep:", error.message)), 60_000);
+}
+
+// For tests and size checks, which load this file without starting the server.
+module.exports = { buildTransaction, proof, proofMemo, resolveQuote, submissionProblem };

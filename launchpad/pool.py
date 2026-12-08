@@ -27,6 +27,7 @@ import json
 import multiprocessing
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -42,6 +43,7 @@ SUFFIX = "qbit"
 PRIVATE_DIR = os.path.join(HERE, "..", "private", "launchpad")
 DB_PATH = os.path.join(PRIVATE_DIR, "pool.db")
 CHUNK = 50_000
+GRINDER = os.path.join(HERE, "grinder", "target", "release", "qbit-grind")  # Rust search, see grinder/; cargo build --release
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -74,13 +76,20 @@ CREATE TABLE IF NOT EXISTS slots (
     vault TEXT,
     uri TEXT,
     image TEXT,
+    quote TEXT,
+    prepared_tx TEXT,
+    launch_digest TEXT,
+    launch_key_hash TEXT,
+    launch_key_sig TEXT,
+    image_sha256 TEXT,
     UNIQUE (job_id, slice_index)
 );
 CREATE INDEX IF NOT EXISTS slots_status ON slots (status, id);
 """
 
 # Columns added after the first pool.db was created; connect() adds any that are missing.
-LATE_SLOT_COLUMNS = ("rewards", "vault", "uri", "image")
+LATE_SLOT_COLUMNS = ("rewards", "vault", "uri", "image", "quote", "prepared_tx",
+                     "launch_digest", "launch_key_hash", "launch_key_sig", "image_sha256")
 
 
 def now() -> str:
@@ -100,7 +109,7 @@ def connect() -> sqlite3.Connection:
 
 
 def add_missing_slot_columns(db: sqlite3.Connection) -> None:
-    """ALTER TABLE ADD COLUMN for databases made before the creator-rewards columns; a no-op once they exist."""
+    """ALTER TABLE ADD COLUMN for databases made before the late slot columns; a no-op once they exist."""
     have = {row[1] for row in db.execute("PRAGMA table_info(slots)")}
     for column in LATE_SLOT_COLUMNS:
         if column in have:
@@ -228,8 +237,26 @@ def scan(task: tuple[bytes, int, int]) -> int | None:
     return None
 
 
+def native_counter(entropy: bytes, workers: int) -> int | None:
+    """Smallest counter for SUFFIX from the Rust grinder on `workers` threads, or None when it is not built or fails."""
+    if not os.access(GRINDER, os.X_OK):
+        return None
+    try:
+        run = subprocess.run([GRINDER, "--threads", str(workers), "--suffix", SUFFIX], input=entropy.hex() + "\n",
+                             capture_output=True, text=True, check=True)
+        return int(run.stdout)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        detail = getattr(error, "stderr", None) or error
+        print(f"qbit-grind failed ({str(detail).strip()}), using the Python search", file=sys.stderr, flush=True)
+        return None
+
+
 def find_counter(entropy: bytes, pool: multiprocessing.pool.Pool, workers: int) -> int:
-    """Smallest counter for SUFFIX. Rounds finish before the next starts, so the first hit is minimal."""
+    """Smallest counter for SUFFIX: the Rust grinder if it is built, else the Python search below.
+    Python rounds finish before the next starts, so the first hit is minimal."""
+    counter = native_counter(entropy, workers)
+    if counter is not None:
+        return counter
     start = 0
     while True:
         tasks = [(entropy, start + i * CHUNK, CHUNK) for i in range(workers * 4)]

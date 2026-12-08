@@ -25,12 +25,13 @@ Leaf `k` is `SHA-256(0x00 || entropy of slice k)`. The leaves are padded with
 32 zero bytes up to the next power of two, and every node above them is
 `SHA-256(0x01 || left || right)`. The top node is the pool root.
 
-The launch transaction carries a memo with the job, the slice, the counter
-and the pool root. After the coin exists, its token page publishes the slice's
-bits and its Merkle path: the sibling hashes from the leaf up to the root,
-where bit `i` of the slice number set means sibling `i` is on the left. The
-sibling hashes reveal nothing about other slices. Unused slices stay private,
-because each one is a future mint's private key.
+The launch transaction carries a memo with the job, the slice and the
+counter; the pool root is in the seal transaction. After the coin exists, its
+token page publishes the slice's bits and its Merkle path: the sibling hashes
+from the leaf up to the root, where bit `i` of the slice number set means
+sibling `i` is on the left. The sibling hashes reveal nothing about other
+slices. Unused slices stay private, because each one is a future mint's
+private key.
 
 Check a launched coin with nothing but Python. The verifier recomputes the
 mint, walks the Merkle path up to the root and compares it with `seals.json`:
@@ -39,13 +40,62 @@ mint, walks the Merkle path up to the root and compares it with `seals.json`:
 python3 launchpad/verify_token.py proof.json
 ```
 
+## Launch key
+
+Every coin can carry a launch key: a one-time, hash-based signature by the
+launcher over the coin's mint, the launcher's wallet, the name, the symbol and
+the image. It is made in the launcher's browser. The launchpad only checks and
+publishes it.
+
+1. **Seed.** The launcher's wallet signs this message once (its UTF-8 bytes):
+
+   ```
+   QUBIT launchpad launch key v1
+
+   Sign to create the one-time keys that sign your launches. This is not a transaction and costs nothing.
+   ```
+
+   The seed is `SHA-256("QUBIT-v1" || 0x10 || the 64-byte ed25519 signature)`.
+   The wallet signature and the seed never leave the browser.
+2. **Key.** One WOTS+ key per coin, the scheme of the QUBIT Vault
+   (`vault/tests/reference/wots_ref.py`): `n = 32`, `w = 16`, 67 chains. Every
+   hash input starts with `"QUBIT-v1"` and a domain byte: `0x01` chain step,
+   `0x02` public key, `0x05` secret key. The vault value is the coin's 32-byte
+   mint address and the key index is 0. A mint launches once, so its key signs
+   once.
+3. **Digest.** `SHA-256("QUBIT-v1" || 0x11 || mint || launcher ||
+   u16le(len name) || name || u16le(len symbol) || symbol || SHA-256(image))`,
+   with the name and symbol as the UTF-8 bytes of the trimmed text and the
+   image as the uploaded bytes.
+4. **Signature.** The key's WOTS+ signature of the digest: 67 x 32 = 2,144
+   bytes.
+
+The launch transaction's memo carries the key's public key hash in base58, so
+the launcher's wallet commits to it on chain when it signs the launch. The
+proof's `launchKey` holds the hash, the signature, the image hash and the
+digest. `verify_token.py` recomputes the digest and the public key hash from
+the signature, prints `Launch key` only if both match, and shows the key to
+compare with the launch memo.
+
+## Pairs
+
+A coin trades against SOL by default, or against another token pump.fun
+accepts as a quote, such as USDC or an eligible pump.fun coin like QUBIT. On a
+custom pair the launcher can set a creator fee of up to 3%. A dev buy is
+available on SOL launches.
+
 ## Rewards
 
-The launchpad keeps no fees. Each launcher picks one of pump.fun's reward modes:
+On a SOL launch without a dev buy, creator rewards are shared: 90% go to the
+launcher and 10% to QUBIT. The split is set through pump.fun's fee sharing
+inside the launch transaction and locked in the same step, so nobody can change
+it afterwards, QUBIT included. Each launcher picks one of pump.fun's reward
+modes:
 
-- **Creator rewards** (default): the fees go to the launcher's wallet.
-- **Holder rewards**: the fees go to holders.
-- **Creator rewards in a QUBIT Vault** (optional): the coin's pump.fun creator
+- **Creator rewards** (default): the fees go to the launcher's wallet, minus
+  QUBIT's 10% on the launches above.
+- **Holder rewards**: the fees go to holders, with no split.
+- **Creator rewards in a QUBIT Vault** (optional, no split): the coin's pump.fun creator
   is the treasury of the launcher's QUBIT Vault, a program address derived from
   the seeds `"treasury"` and the vault address under the vault program
   `3kQoxmBhrQztTBRVhqkGbMbUcpQpK64cbadrt2y9kbjX`. It has no private key. Anyone

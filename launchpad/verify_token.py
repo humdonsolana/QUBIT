@@ -5,11 +5,16 @@ The proof (from the token page) holds the token's 16 bitstrings from the IBM
 job, the counter, the mint and the slice's Merkle path. This recomputes the
 mint with the rule in RULE.md, walks the path up to the pool root and compares
 that root with the seal published in launchpad/seals.json before any coin
-launched. The root must also equal the one in the launch transaction's memo.
+launched. The root must also equal the one in the seal transaction on chain.
 
 If the proof says the creator rewards are locked in a QUBIT Vault, this also
 recomputes the vault's treasury (the program address that must be the coin's
 pump.fun creator).
+
+If the proof has a launch key, this also recomputes the digest of the coin's
+mint, launcher, name, symbol and image, and checks that the key's one-time
+hash-based signature (WOTS+, SHA-256) of that digest leads to the public key
+hash the proof states.
 
 Usage:
     python3 launchpad/verify_token.py proof.json
@@ -32,6 +37,12 @@ import verify  # noqa: E402
 SUFFIX = "qbit"
 SEALS_PATH = os.path.join(HERE, "seals.json")
 VAULT_PROGRAM_ID = "3kQoxmBhrQztTBRVhqkGbMbUcpQpK64cbadrt2y9kbjX"
+# Launch key: WOTS+ as in vault/tests/reference/wots_ref.py, one key per mint (the vault), key index 0.
+WOTS_PREFIX = b"QUBIT-v1"
+WOTS_N = 32  # bytes of a hash, an address and a chain element
+WOTS_W = 16  # Winternitz parameter: digits run 0..15
+WOTS_LEN = 67  # chains: 64 message digits + 3 checksum digits
+LAUNCH_KEY_INDEX = 0
 
 
 def leaf_hash(entropy: bytes) -> bytes:
@@ -102,6 +113,82 @@ def treasury_of(vault: str) -> str:
     return verify.b58encode(address)
 
 
+def sha256(*parts: bytes) -> bytes:
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part)
+    return digest.digest()
+
+
+def wots_chain(vault: bytes, key_index: int, index: int, start: int, count: int, value: bytes) -> bytes:
+    """Steps start .. start + count - 1 of hash chain `index` of one WOTS+ key, applied to `value`."""
+    for step in range(start, start + count):
+        value = sha256(WOTS_PREFIX, b"\x01", vault, key_index.to_bytes(8, "little"), bytes([index, step]), value)
+    return value
+
+
+def wots_digits(message: bytes) -> list[int]:
+    """The 64 digits of a 32-byte message (high nibble first), then 3 checksum digits."""
+    out: list[int] = []
+    for byte in message:
+        out.extend((byte >> 4, byte & 0x0F))
+    checksum = sum(WOTS_W - 1 - digit for digit in out)
+    out.extend(((checksum >> 8) & 0x0F, (checksum >> 4) & 0x0F, checksum & 0x0F))
+    return out
+
+
+def wots_public_key_hash(vault: bytes, key_index: int, message: bytes, signature: bytes) -> bytes:
+    """The public key hash that a WOTS+ signature of `message` leads to. The signature is right if the key has this hash.
+
+    The rule is wots_ref.py's verify: n = 32, w = 16, SHA-256, every input starts with "QUBIT-v1" and a domain byte
+    (0x01 chain step, 0x02 public key), and a chain step also carries the vault, the key index, the chain and the step.
+    """
+    if len(vault) != WOTS_N or len(message) != WOTS_N or len(signature) != WOTS_LEN * WOTS_N:
+        raise ValueError("a WOTS+ check takes a 32-byte vault, a 32-byte message and a 2144-byte signature")
+    public = [
+        wots_chain(vault, key_index, j, digit, WOTS_W - 1 - digit, signature[j * WOTS_N:(j + 1) * WOTS_N])
+        for j, digit in enumerate(wots_digits(message))
+    ]
+    return sha256(WOTS_PREFIX, b"\x02", vault, key_index.to_bytes(8, "little"), b"".join(public))
+
+
+def launch_digest(mint: bytes, launcher: bytes, name: str, symbol: str, image_sha256: bytes) -> bytes:
+    """The 32-byte message a coin's launch key signs.
+
+    SHA-256("QUBIT-v1" || 0x11 || mint || launcher || u16le(len name) || name || u16le(len symbol) || symbol || image_sha256).
+    The mint, the launcher's wallet address and the image hash are 32 bytes each. The name and the symbol are UTF-8 exactly
+    as the coin carries them (no trimming, no normalization), and the lengths count bytes. ValueError if a text has no
+    UTF-8 form (a lone surrogate) or is longer than 65535 bytes.
+    """
+    name_utf8, symbol_utf8 = name.encode("utf-8"), symbol.encode("utf-8")
+    if len(name_utf8) > 0xFFFF or len(symbol_utf8) > 0xFFFF:
+        raise ValueError("the name and the symbol are at most 65535 bytes each")
+    return sha256(WOTS_PREFIX, b"\x11", mint, launcher, len(name_utf8).to_bytes(2, "little"), name_utf8,
+                  len(symbol_utf8).to_bytes(2, "little"), symbol_utf8, image_sha256)
+
+
+def hex_bytes(value: object, length: int) -> bytes | None:
+    """`value` as exactly `length` bytes from a hex string (no spaces), or None."""
+    if not isinstance(value, str) or len(value) != 2 * length:
+        return None
+    try:
+        raw = bytes.fromhex(value)
+    except ValueError:
+        return None
+    return raw if len(raw) == length else None
+
+
+def address_bytes(value: object) -> bytes | None:
+    """A Solana address (base58) as its 32 bytes, or None if `value` is not one."""
+    if not isinstance(value, str):
+        return None
+    try:
+        key = b58decode(value)
+    except ValueError:
+        return None
+    return key if len(key) == 32 else None
+
+
 def load(source: str) -> dict:
     if source.startswith("https://"):
         with urllib.request.urlopen(source, timeout=30) as response:
@@ -153,6 +240,53 @@ def report_creator(creator: object) -> bool:
     return True
 
 
+def report_launch_key(proof: dict) -> bool:
+    """Print what the proof says about the coin's launch key. False if it does not check out.
+
+    The launch key is a one-time hash-based key (WOTS+) made from the launcher's wallet, one key per mint. Its signature must be
+    a signature of the digest of this coin's mint, launcher, name, symbol and image, and must lead to the public key hash the
+    proof states. A proof without a launchKey is an older coin: nothing to check, nothing printed.
+    """
+    launch_key = proof.get("launchKey")
+    if launch_key is None:
+        return True
+    if not isinstance(launch_key, dict):
+        print("Launch key  : not verified, the launchKey entry is not an object")
+        return False
+    creator, name, symbol = proof.get("creator"), proof.get("name"), proof.get("symbol")
+    mint = address_bytes(proof.get("mint"))
+    launcher = address_bytes(creator.get("wallet")) if isinstance(creator, dict) else None
+    claimed = hex_bytes(launch_key.get("publicKeyHash"), WOTS_N)
+    signature = hex_bytes(launch_key.get("signature"), WOTS_LEN * WOTS_N)
+    image = hex_bytes(launch_key.get("imageSha256"), 32)
+    digest = hex_bytes(launch_key.get("digest"), 32)
+    invalid = [label for label, value in (
+        ("mint", mint), ("launcher wallet", launcher),
+        ("name", name if isinstance(name, str) else None), ("symbol", symbol if isinstance(symbol, str) else None),
+        ("publicKeyHash", claimed), ("signature", signature), ("imageSha256", image), ("digest", digest),
+    ) if value is None]
+    if invalid:
+        print(f"Launch key  : not verified, the proof has no valid {', '.join(invalid)}")
+        return False
+    try:
+        expected = launch_digest(mint, launcher, name, symbol, image)
+    except ValueError as error:
+        print(f"Launch key  : not verified, the name and symbol cannot be hashed ({error})")
+        return False
+    if digest != expected:
+        print(f"Launch key  : not verified, digest {digest.hex()} is not the digest of this coin's mint, launcher, name, "
+              f"symbol and image, which is {expected.hex()}")
+        return False
+    derived = wots_public_key_hash(mint, LAUNCH_KEY_INDEX, expected, signature)
+    if derived != claimed:
+        print(f"Launch key  : not verified, the signature leads to public key hash {derived.hex()}, "
+              f"not to the stated {claimed.hex()}")
+        return False
+    print(f"Launch key  : signed by a one-time hash-based key (WOTS+, SHA-256), key {verify.b58encode(derived)} "
+          "(must equal the key in the launch memo)")
+    return True
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print("Usage: python3 launchpad/verify_token.py <proof.json | https://.../token/MINT>", file=sys.stderr)
@@ -172,13 +306,14 @@ def main(argv: list[str]) -> int:
     print(f"Derived     : {derived}")
     print(f"Mint        : {proof['mint']}")
     print(f"Pool root   : {root or 'none, the slice number or path length does not fit the pool'} "
-          "(from the Merkle path, must equal the root in the launch memo)")
+          "(from the Merkle path, must equal the root in seals.json and in the seal transaction on chain)")
     if seal:
         print(f"Sealed root : {seal['root']} (launchpad/seals.json, seal transaction {seal.get('sealTx') or 'not recorded'})")
         print(f"Launch      : {proof.get('launchSignature')} (must come after the seal transaction)")
     else:
         print(f"Sealed root : none, job {job['id']} is not in launchpad/seals.json")
     creator_ok = report_creator(proof.get("creator"))
+    launch_key_ok = report_launch_key(proof)
     if job.get("dryRun"):
         print("WARNING     : DRY RUN proof from a local simulator, not quantum hardware")
 
@@ -187,6 +322,7 @@ def main(argv: list[str]) -> int:
         ("Merkle path", root is not None and root == pool["root"]),
         ("seal", seal is not None and seal["root"] == root and int(seal["slices"]) == slices),
         ("creator", creator_ok),
+        ("launch key", launch_key_ok),
     ) if not ok]
     if failed:
         print(f"RESULT      : NO MATCH ({', '.join(failed)})")

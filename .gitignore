@@ -10,3 +10,4 @@ mint_keypair.b58
 __pycache__/
 
 node_modules/
+.ssh
