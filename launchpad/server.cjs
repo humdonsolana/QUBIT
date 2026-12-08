@@ -22,16 +22,22 @@
 //   GET  /token/<mint>     proof of a launched token, its creator and its top holders
 //   GET  /launch-tx/<sig>  a launched token's launch transaction by its signature, as signed (base64), from an RPC with history
 //   GET  /tokens           launched tokens of this pool, newest first (?cursor=&limit=)
+//
+// Per-launch lookup tables (LAUNCH_TABLE_KEYPAIR): a launch too large to carry QUBIT's fee (a dev buy with the split
+// takes 1405 bytes) gets a lookup table of its own, made and paid for by the table authority, holding that coin's
+// accounts, so the launch with its fee fits one transaction. A sweep deactivates each table once no launch can use it
+// and closes it after the cool-down, which returns its rent to the authority.
 //   GET  /stats            pool stock and sealed roots
 
 "use strict";
 
 const crypto = require("node:crypto");
+const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const {
-  AddressLookupTableAccount, ComputeBudgetProgram, Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram,
+  AddressLookupTableAccount, AddressLookupTableProgram, ComputeBudgetProgram, Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram,
   TransactionInstruction, TransactionMessage, VersionedTransaction,
 } = require("@solana/web3.js");
 const {
@@ -105,6 +111,20 @@ const FEE_SHARE_COMPUTE_UNITS = 300_000;
 // What a separate fee share transaction pays rent for: the sharing config, and on a token pair the quote account of its
 // creator vault (170 bytes on Token-2022, 165 on SPL Token).
 const SHARING_CONFIG_LEN = 1024;
+// The table authority: payer and authority of every per-launch lookup table, from the keypair file LAUNCH_TABLE_KEYPAIR
+// (a JSON array of the 64 secret key bytes, kept outside the repo). Only its address is ever logged. Without it, a
+// launch too large for its fee goes as before (a dev buy: flat fee when it fits, else none; otherwise refused).
+const TABLE_AUTHORITY = tableAuthority(process.env.LAUNCH_TABLE_KEYPAIR);
+// A table serves the launches prepared in its first TABLE_REUSE_MS, is deactivated after TABLE_LIFETIME_MS (any
+// transaction that uses it has long expired: a blockhash lasts about 90 s) and closed TABLE_COOLDOWN_MS later (a
+// deactivated table can be closed once its deactivation slot leaves the 512 recent slot hashes, about 3.5 minutes).
+const TABLE_REUSE_MS = 3 * 60_000;
+const TABLE_LIFETIME_MS = 5 * 60_000;
+const TABLE_COOLDOWN_MS = 5 * 60_000;
+const TABLE_COMPUTE_UNITS = 25_000; // create + extend of 13 accounts measured 20,115
+// What the authority keeps on top of a table's rent before it makes one: the fees of making, deactivating and closing it.
+const TABLE_FEE_RESERVE = 100_000;
+const U64_MAX = 18446744073709551615n;
 const QUOTE_ACCOUNT_LEN = 170;
 
 const db = new DatabaseSync(DB_PATH);
@@ -113,6 +133,11 @@ db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
 // "pending" (sent after the launch confirms) or "failed". Added the first time sharing is on.
 if (FEE_SHARE && !db.prepare("PRAGMA table_info(slots)").all().some(({ name }) => name === "fee_share_status")) {
   db.exec("ALTER TABLE slots ADD COLUMN fee_share_status TEXT");
+}
+// Per-launch lookup tables: status "active" (made, possibly in use), "deactivating" (cooling down) or "closed".
+if (TABLE_AUTHORITY) {
+  db.exec("CREATE TABLE IF NOT EXISTS launch_tables (address TEXT PRIMARY KEY, slot_id INTEGER NOT NULL, created_at TEXT NOT NULL, " +
+    "status TEXT NOT NULL, deactivated_at TEXT, signature TEXT)");
 }
 const connection = new Connection(RPC_URL, "confirmed");
 const online = new OnlinePumpSdk(connection);
@@ -136,6 +161,20 @@ const sha256 = (data) => crypto.createHash("sha256").update(data).digest();
 const nowIso = () => new Date().toISOString();
 const originAllowed = (origin) => ALLOWED_ORIGINS.some((allowed) => (typeof allowed === "string" ? allowed === origin : allowed.test(origin)));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The keypair of LAUNCH_TABLE_KEYPAIR, or null when it is not set; an unreadable file stops the server. The secret never
+// appears in an error or a log.
+function tableAuthority(file) {
+  if (!file?.trim()) return null;
+  let secret;
+  try {
+    secret = Uint8Array.from(JSON.parse(fs.readFileSync(file.trim(), "utf8")));
+  } catch {
+    throw new Error("LAUNCH_TABLE_KEYPAIR must name a readable JSON keypair file");
+  }
+  if (secret.length !== 64) throw new Error("LAUNCH_TABLE_KEYPAIR must hold a 64-byte secret key");
+  return Keypair.fromSecretKey(secret);
+}
 
 // FEE_SHARE from its two settings: null (off) while either is missing or the share is 0; a malformed one stops the server.
 function feeShareSetting(bps, wallet) {
@@ -443,7 +482,8 @@ async function resolveQuote(p) {
 
 // treasury: the vault treasury that becomes the pump creator ("vault" rewards); otherwise the launcher wallet is the creator.
 // quote: the resolved pair (resolveQuote), or null for SOL. feeShare: fee share instructions that ride in the launch.
-async function buildTransaction({ p, uri, mint, memo, computeUnits, treasury, quote, feeShare = [] }) {
+// tables: lookup tables beyond pump.fun's, such as the launch's own (launchTable).
+async function buildTransaction({ p, uri, mint, memo, computeUnits, treasury, quote, feeShare = [], tables = [] }) {
   const [global, feeConfig, { value: table }] = await Promise.all([
     online.fetchGlobal(), online.fetchFeeConfig(), connection.getAddressLookupTable(PUMP_LOOKUP_TABLE),
   ]);
@@ -494,8 +534,116 @@ async function buildTransaction({ p, uri, mint, memo, computeUnits, treasury, qu
       ...feeShare,
       new TransactionInstruction({ programId: MEMO_PROGRAM_ID, keys: [], data: Buffer.from(memo, "utf8") }),
     ],
-  }).compileToV0Message([lookup]);
+  }).compileToV0Message([lookup, ...tables]);
   return { tx: new VersionedTransaction(message), lastValidBlockHeight };
+}
+
+// Sends instructions signed and paid by the table authority, and waits until they are confirmed. Returns the signature
+// and the slot it landed in.
+async function sendAuthorityTx(instructions, units = TABLE_COMPUTE_UNITS) {
+  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
+  const tx = new VersionedTransaction(new TransactionMessage({
+    payerKey: TABLE_AUTHORITY.publicKey,
+    recentBlockhash: blockhash,
+    instructions: [
+      ComputeBudgetProgram.setComputeUnitLimit({ units }),
+      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: MICRO_LAMPORTS }),
+      ...instructions,
+    ],
+  }).compileToV0Message());
+  tx.sign([TABLE_AUTHORITY]);
+  const signature = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false, preflightCommitment: "confirmed" });
+  const { value } = await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, "confirmed");
+  if (value.err) throw new Error(`transaction ${signature} failed: ${JSON.stringify(value.err)}`);
+  const status = (await connection.getSignatureStatuses([signature])).value[0];
+  return { signature, slot: status?.slot ?? 0 };
+}
+
+// The accounts of a compiled launch that a lookup table can hold: every static key but the signers and the programs
+// it calls (a program id must be a static key).
+function tableAddresses(message) {
+  const signers = message.header.numRequiredSignatures;
+  const programs = new Set(message.compiledInstructions.map((ix) => ix.programIdIndex));
+  return message.staticAccountKeys.filter((key, i) => i >= signers && !programs.has(i));
+}
+
+// A lookup table for a slot's launch that holds every account `addresses` names: an active one this slot already has
+// from the last TABLE_REUSE_MS, or a new one the authority makes and pays for. Waits until the table is usable (one
+// slot after it was filled). Throws when the authority cannot afford one or the chain refuses it; the caller then
+// launches without it.
+async function launchTable(slotId, addresses) {
+  const recent = new Date(Date.now() - TABLE_REUSE_MS).toISOString();
+  for (const row of db.prepare("SELECT address FROM launch_tables WHERE slot_id = ? AND status = 'active' AND created_at > ?").all(slotId, recent)) {
+    const { value } = await connection.getAddressLookupTable(new PublicKey(row.address));
+    if (value?.isActive() && addresses.every((address) => value.state.addresses.some((held) => held.equals(address)))) return value;
+  }
+  const rent = await connection.getMinimumBalanceForRentExemption(56 + 32 * addresses.length);
+  if (await connection.getBalance(TABLE_AUTHORITY.publicKey, "confirmed") < rent + TABLE_FEE_RESERVE) {
+    throw new Error(`the table authority ${TABLE_AUTHORITY.publicKey.toBase58()} is low on SOL`);
+  }
+  const authority = TABLE_AUTHORITY.publicKey;
+  // One retry with a fresh recent slot: the first table made on a fresh test fork failed its preflight once.
+  let made = null;
+  let address;
+  for (let attempt = 0; attempt < 2 && !made; attempt++) {
+    const recentSlot = await connection.getSlot("finalized");
+    let create;
+    [create, address] = AddressLookupTableProgram.createLookupTable({ authority, payer: authority, recentSlot });
+    const extend = AddressLookupTableProgram.extendLookupTable({ lookupTable: address, authority, payer: authority, addresses });
+    // Recorded before it is sent, so the sweep closes it whatever happens next (one never made is marked closed).
+    db.prepare("INSERT OR IGNORE INTO launch_tables (address, slot_id, created_at, status) VALUES (?, ?, ?, 'active')")
+      .run(address.toBase58(), slotId, nowIso());
+    made = await sendAuthorityTx([create, extend]).catch((error) => {
+      if (attempt === 1) throw error;
+      console.error(`making a launch table for slot ${slotId} failed, retrying: ${error.message}`);
+      return null;
+    });
+  }
+  const { signature, slot } = made;
+  db.prepare("UPDATE launch_tables SET signature = ? WHERE address = ?").run(signature, address.toBase58());
+  console.log(`launch table ${address.toBase58()} for slot ${slotId} (${addresses.length} accounts) in ${signature}`);
+  for (let i = 0; i < 40; i++) {
+    const [{ value }, now] = await Promise.all([connection.getAddressLookupTable(address), connection.getSlot("confirmed")]);
+    if (value && now > Math.max(slot, Number(value.state.lastExtendedSlot))) return value;
+    await sleep(400);
+  }
+  throw new Error(`launch table ${address.toBase58()} did not become usable`);
+}
+
+// Deactivates the tables no launch can use any more (TABLE_LIFETIME_MS old), and closes the cooled-down ones into the
+// authority. A table that is not on chain (its creation failed) is marked closed. Each failure is retried next sweep.
+async function sweepTables() {
+  const before = (ms) => new Date(Date.now() - ms).toISOString();
+  const authority = TABLE_AUTHORITY.publicKey;
+  for (const row of db.prepare("SELECT * FROM launch_tables WHERE status = 'active' AND created_at < ?").all(before(TABLE_LIFETIME_MS))) {
+    try {
+      const lookupTable = new PublicKey(row.address);
+      const { value } = await connection.getAddressLookupTable(lookupTable);
+      if (!value) {
+        db.prepare("UPDATE launch_tables SET status = 'closed' WHERE address = ?").run(row.address);
+        continue;
+      }
+      if (value.state.deactivationSlot === U64_MAX) {
+        await sendAuthorityTx([AddressLookupTableProgram.deactivateLookupTable({ lookupTable, authority })], 5_000);
+      }
+      db.prepare("UPDATE launch_tables SET status = 'deactivating', deactivated_at = ? WHERE address = ?").run(nowIso(), row.address);
+      console.log(`deactivated launch table ${row.address}`);
+    } catch (error) {
+      console.error(`deactivating launch table ${row.address}: ${error.message}`);
+    }
+  }
+  for (const row of db.prepare("SELECT * FROM launch_tables WHERE status = 'deactivating' AND deactivated_at < ?").all(before(TABLE_COOLDOWN_MS))) {
+    try {
+      const lookupTable = new PublicKey(row.address);
+      if (await connection.getAccountInfo(lookupTable, "confirmed")) {
+        await sendAuthorityTx([AddressLookupTableProgram.closeLookupTable({ lookupTable, authority, recipient: authority })], 5_000);
+      }
+      db.prepare("UPDATE launch_tables SET status = 'closed' WHERE address = ?").run(row.address);
+      console.log(`closed launch table ${row.address}`);
+    } catch (error) {
+      console.error(`closing launch table ${row.address} (retried next sweep): ${error.message}`);
+    }
+  }
 }
 
 // The flat fee of a "holders" launch, or of any launch with a dev buy (which leaves no room for the split), while sharing
@@ -612,32 +760,55 @@ async function prepare(body, ip) {
     const keyHash = recordLaunchKey(slot, p);
     const { metadataUri: uri, image } = p.metadataUri ? { metadataUri: p.metadataUri, image: null } : await uploadMetadata(p);
     const launch = { p, uri, mint, memo: proofMemo(slot, job, keyHash), treasury: vault?.treasury, quote };
-    // The fee share rides in the launch, atomic with it, when both fit the wallet's size limit together (a SOL launch
-    // without a dev buy). A "vault" launch that carries it has the launcher's wallet as pump creator until the sharing
-    // config takes over in the same transaction, with the treasury holding the rest of the split. Too large together, a
-    // "creator" launch goes without the split, or with it in a transaction of its own (FEE_SHARE_SEPARATE) sent once the
-    // launch confirms; a "vault" launch goes as before, its treasury the pump creator.
-    // A "holders" launch pays the flat fee instead, in a transfer that rides in the launch the same way. A launch too large
-    // to carry QUBIT's fee is refused, never sent without it, except one with a dev buy: the split never fits next to
-    // it (1405 bytes), so it carries the flat fee when that fits and otherwise goes out without a QUBIT fee.
+    // QUBIT's fee rides in the launch, atomic with it: the split of the creator fees (pump.fun's fee sharing, locked in
+    // the same transaction) on a "creator" or "vault" launch, the flat fee on a "holders" one, whose creator fees cannot be
+    // split. A "vault" launch that carries the split has the launcher's wallet as pump creator until the sharing config
+    // takes over in the same transaction, with the treasury holding the rest. When the launch with its fee is too large
+    // for the wallet's size limit, it gets a lookup table of its own (launchTable, with LAUNCH_TABLE_KEYPAIR). Still too
+    // large: a launch with a dev buy tries the flat fee instead and otherwise goes without a QUBIT fee (dev buys come
+    // first); a "creator" launch may send the split as its own transaction (FEE_SHARE_SEPARATE); any other is refused.
     const devBuy = p.devBuyLamports > 0;
-    const beneficiary = devBuy ? null : feeShareBeneficiary(p.creator, p.rewards, vault?.treasury);
-    const flatFee = FEE_SHARE ? flatFeeInstructions(p.creator, p.rewards, devBuy) : [];
-    const feeShare = beneficiary ? await feeShareInstructions({ launcher: p.creator, beneficiary, mint, quote, separate: false }) : flatFee;
-    const shared = { ...launch, treasury: beneficiary ? undefined : launch.treasury, feeShare };
-    let probe = await buildTransaction({ ...(feeShare.length > 0 ? shared : launch), computeUnits: 1_400_000 });
-    const tooLarge = feeShare.length > 0 && serializedSize(probe.tx) > MAX_LAUNCH_TX_BYTES;
-    const separate = tooLarge && FEE_SHARE_SEPARATE && p.rewards === "creator";
+    const beneficiary = feeShareBeneficiary(p.creator, p.rewards, vault?.treasury);
+    const options = [];
+    if (beneficiary) {
+      options.push({ kind: "split", fee: await feeShareInstructions({ launcher: p.creator, beneficiary, mint, quote, separate: false }) });
+    }
+    const flat = FEE_SHARE ? flatFeeInstructions(p.creator, p.rewards, devBuy) : [];
+    if (flat.length > 0 && (!beneficiary || devBuy)) options.push({ kind: "flat", fee: flat });
+    const plan = (option) => (option ? { ...launch, treasury: option.kind === "split" ? undefined : launch.treasury, feeShare: option.fee } : launch);
+    const fits = (built) => serializedSize(built.tx) <= MAX_LAUNCH_TX_BYTES;
+    let chosen = null;
+    let table = null;
+    let probe;
+    for (const option of options) {
+      probe = await buildTransaction({ ...plan(option), computeUnits: 1_400_000 });
+      if (fits(probe)) {
+        chosen = option;
+        break;
+      }
+      if (!TABLE_AUTHORITY) continue;
+      const own = await launchTable(slot.id, tableAddresses(probe.tx.message))
+        .catch((error) => console.error(`no launch table for slot ${slot.id}: ${error.message}`));
+      if (!own) continue;
+      const tabled = await buildTransaction({ ...plan(option), computeUnits: 1_400_000, tables: [own] });
+      if (fits(tabled)) {
+        [chosen, table, probe] = [option, own, tabled];
+        break;
+      }
+    }
+    const tooLarge = options.length > 0 && !chosen;
+    const separate = tooLarge && !devBuy && Boolean(beneficiary) && FEE_SHARE_SEPARATE && p.rewards === "creator";
     if (tooLarge && !separate && !devBuy) {
       throw new HttpError(400, "this name and ticker make the launch too large to carry QUBIT's fee; use a shorter name or ticker");
     }
-    if (tooLarge) probe = await buildTransaction({ ...launch, computeUnits: 1_400_000 });
-    if (serializedSize(probe.tx) > MAX_LAUNCH_TX_BYTES) {
+    if (!chosen) probe = await buildTransaction({ ...launch, computeUnits: 1_400_000 });
+    if (!fits(probe)) {
       throw new HttpError(400, "this name and ticker make the launch too large for wallet safety checks; use a shorter name or ticker");
     }
     const { unitsConsumed: units } = await simulate(probe.tx);
     // Unsigned: the wallet signs first (and may add Lighthouse assertions), then /launch/submit adds the mint's signature.
-    const built = await buildTransaction({ ...(feeShare.length > 0 && !tooLarge ? shared : launch), computeUnits: Math.ceil(units * 1.25) });
+    const built = await buildTransaction({ ...plan(chosen), computeUnits: Math.ceil(units * 1.25), tables: table ? [table] : [] });
+    if (!fits(built)) throw new Error(`slot ${slot.id}: the final launch outgrew the size its probe had`);
     const transaction = Buffer.from(built.tx.serialize()).toString("base64");
     const feeShareTransaction = separate
       ? Buffer.from((await buildFeeShareTransaction({ launcher: p.creator, mint, quote, blockhash: built.tx.message.recentBlockhash }))
@@ -646,7 +817,8 @@ async function prepare(body, ip) {
     db.prepare("UPDATE slots SET name = ?, symbol = ?, rewards = ?, vault = ?, uri = ?, image = ?, quote = ?, prepared_tx = ? WHERE id = ?")
       .run(p.name, p.symbol, p.rewards, vault ? vault.vault.toBase58() : null, uri, image, quote ? quote.mint.toBase58() : null, transaction, slot.id);
     handedOut = true;
-    console.log(`prepared ${slot.mint} for ${p.creator.toBase58()} (slot ${slot.id}, ${p.rewards} rewards, quote ${quote ? quote.mint.toBase58() : "SOL"})`);
+    const fee = chosen ? `${chosen.kind}${table ? `, table ${table.key.toBase58()}` : ""}` : separate ? "separate split" : "no QUBIT fee";
+    console.log(`prepared ${slot.mint} for ${p.creator.toBase58()} (slot ${slot.id}, ${p.rewards} rewards, quote ${quote ? quote.mint.toBase58() : "SOL"}, ${fee})`);
     return {
       mint: slot.mint,
       transaction,
@@ -657,8 +829,8 @@ async function prepare(body, ip) {
       proof: { job: slot.job_id, slice: slot.slice_index, root, dryRun: Boolean(job.dry_run) },
       ...(feeShareTransaction && { feeShareTransaction }),
       ...(FEE_SHARE && {
-        feeShareBps: beneficiary && (!tooLarge || separate) ? FEE_SHARE.bps : 0,
-        flatFeeLamports: flatFee.length > 0 && !tooLarge ? FLAT_FEE_LAMPORTS : 0,
+        feeShareBps: chosen?.kind === "split" || separate ? FEE_SHARE.bps : 0,
+        flatFeeLamports: chosen?.kind === "flat" ? FLAT_FEE_LAMPORTS : 0,
       }),
     };
   } finally {
@@ -1004,7 +1176,8 @@ async function launchTx(signature) {
   const tx = await rpc("getTransaction", [slot.launch_sig, { encoding: "base64", commitment: "confirmed", maxSupportedTransactionVersion: 0 }],
     INDEX_RPC_URL || RPC_URL);
   if (!tx) throw new HttpError(404, "the launch transaction is not available yet, try again shortly");
-  const value = { signature: slot.launch_sig, transaction: tx.transaction[0], err: tx.meta?.err ?? null };
+  // loadedAddresses: what the launch's lookup tables resolved to, so it reads after a per-launch table is closed.
+  const value = { signature: slot.launch_sig, transaction: tx.transaction[0], err: tx.meta?.err ?? null, loadedAddresses: tx.meta?.loadedAddresses ?? null };
   launchTxCache.set(signature, value);
   return value;
 }
@@ -1183,7 +1356,9 @@ function stats() {
     // vaultFeeShare: so do "vault" launches that fit one transaction with the split, their treasury its main shareholder.
     // flatFee: "holders" launches pay flatFeeLamports to QUBIT, and so does a launch with a dev buy when the transfer fits.
     features: ["submit", "quote", "launchKey", ...(FEE_SHARE ? ["feeShare"] : []), ...(FEE_SHARE && FEE_SHARE_VAULT ? ["vaultFeeShare"] : []),
-      ...(FLAT_FEE_LAMPORTS ? ["flatFee"] : [])],
+      ...(FLAT_FEE_LAMPORTS ? ["flatFee"] : []),
+      // devBuyFeeShare: launches too large for their fee (a dev buy with the split) get a lookup table of their own.
+      ...(FEE_SHARE && TABLE_AUTHORITY ? ["devBuyFeeShare"] : [])],
     ...(FLAT_FEE_LAMPORTS && { flatFeeLamports: FLAT_FEE_LAMPORTS }),
   };
 }
@@ -1288,7 +1463,11 @@ if (require.main === module) {
     console.log(`QUBIT launchpad API on 127.0.0.1:${PORT} (${SERVE_DRY ? "DRY-RUN pool, test only" : "IBM pool"})`);
   });
   setInterval(() => expireReservations().catch((error) => console.error("expiry sweep:", error.message)), 60_000);
+  if (TABLE_AUTHORITY) {
+    console.log(`launch tables on, authority ${TABLE_AUTHORITY.publicKey.toBase58()}`);
+    setInterval(() => sweepTables().catch((error) => console.error("table sweep:", error.message)), 60_000);
+  }
 }
 
 // For tests and size checks, which load this file without starting the server.
-module.exports = { buildTransaction, proof, proofMemo, resolveQuote, submissionProblem };
+module.exports = { buildTransaction, proof, proofMemo, resolveQuote, submissionProblem, sweepTables, tableAddresses };
