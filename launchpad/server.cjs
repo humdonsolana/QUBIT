@@ -305,9 +305,8 @@ function parseLaunch(body) {
   if (creatorFeeBps > 0 && !quote) throw new HttpError(400, "creatorFeeBps can only be set on a custom pair; SOL pays the pump.fun fee schedule");
   if (!["creator", "holders", "vault"].includes(body.rewards)) throw new HttpError(400, 'rewards must be "creator", "holders" or "vault"');
   if (body.rewards === "vault" && quote) throw new HttpError(400, "vault rewards need a SOL pair: vault fee collection is SOL only");
-  // QUBIT's fee must ride in the launch transaction itself, and a dev buy or a token pair leaves no room for the creator
-  // fee split (measured: 1405 bytes with a SOL dev buy, 1360 and more on a pair, past the 1232-byte limit).
-  if (FEE_SHARE && solBuy > 0) throw new HttpError(400, "dev buys are off: buy your coin in a normal trade right after the launch");
+  // QUBIT's fee rides in the launch transaction itself, and a token pair leaves no room for the creator fee split
+  // (measured: 1360 bytes and more on a pair, past the 1232-byte limit; 1405 with a SOL dev buy, see prepare).
   if (FEE_SHARE && quote && body.rewards !== "holders") {
     throw new HttpError(400, "a custom pair launches with holder rewards; creator and vault rewards trade against SOL");
   }
@@ -499,10 +498,11 @@ async function buildTransaction({ p, uri, mint, memo, computeUnits, treasury, qu
   return { tx: new VersionedTransaction(message), lastValidBlockHeight };
 }
 
-// The flat fee of a "holders" launch while sharing is on: a transfer of FLAT_FEE_LAMPORTS from the launcher to
-// FEE_SHARE.wallet, or nothing (no flat fee set, another reward mode, or the share wallet's own launch).
-function flatFeeInstructions(launcher, rewards) {
-  if (!FLAT_FEE_LAMPORTS || rewards !== "holders" || launcher.equals(FEE_SHARE.wallet)) return [];
+// The flat fee of a "holders" launch, or of any launch with a dev buy (which leaves no room for the split), while sharing
+// is on: a transfer of FLAT_FEE_LAMPORTS from the launcher to FEE_SHARE.wallet, or nothing (no flat fee set, a "creator"
+// or "vault" launch without a dev buy, or the share wallet's own launch).
+function flatFeeInstructions(launcher, rewards, devBuy) {
+  if (!FLAT_FEE_LAMPORTS || (rewards !== "holders" && !devBuy) || launcher.equals(FEE_SHARE.wallet)) return [];
   return [SystemProgram.transfer({ fromPubkey: launcher, toPubkey: FEE_SHARE.wallet, lamports: FLAT_FEE_LAMPORTS })];
 }
 
@@ -618,15 +618,17 @@ async function prepare(body, ip) {
     // "creator" launch goes without the split, or with it in a transaction of its own (FEE_SHARE_SEPARATE) sent once the
     // launch confirms; a "vault" launch goes as before, its treasury the pump creator.
     // A "holders" launch pays the flat fee instead, in a transfer that rides in the launch the same way. A launch too large
-    // to carry QUBIT's fee is refused, never sent without it.
-    const beneficiary = feeShareBeneficiary(p.creator, p.rewards, vault?.treasury);
-    const flatFee = flatFeeInstructions(p.creator, p.rewards);
+    // to carry QUBIT's fee is refused, never sent without it, except one with a dev buy: the split never fits next to
+    // it (1405 bytes), so it carries the flat fee when that fits and otherwise goes out without a QUBIT fee.
+    const devBuy = p.devBuyLamports > 0;
+    const beneficiary = devBuy ? null : feeShareBeneficiary(p.creator, p.rewards, vault?.treasury);
+    const flatFee = FEE_SHARE ? flatFeeInstructions(p.creator, p.rewards, devBuy) : [];
     const feeShare = beneficiary ? await feeShareInstructions({ launcher: p.creator, beneficiary, mint, quote, separate: false }) : flatFee;
     const shared = { ...launch, treasury: beneficiary ? undefined : launch.treasury, feeShare };
     let probe = await buildTransaction({ ...(feeShare.length > 0 ? shared : launch), computeUnits: 1_400_000 });
     const tooLarge = feeShare.length > 0 && serializedSize(probe.tx) > MAX_LAUNCH_TX_BYTES;
     const separate = tooLarge && FEE_SHARE_SEPARATE && p.rewards === "creator";
-    if (tooLarge && !separate) {
+    if (tooLarge && !separate && !devBuy) {
       throw new HttpError(400, "this name and ticker make the launch too large to carry QUBIT's fee; use a shorter name or ticker");
     }
     if (tooLarge) probe = await buildTransaction({ ...launch, computeUnits: 1_400_000 });
@@ -654,7 +656,10 @@ async function prepare(body, ip) {
       quote: quote ? quote.mint.toBase58() : null,
       proof: { job: slot.job_id, slice: slot.slice_index, root, dryRun: Boolean(job.dry_run) },
       ...(feeShareTransaction && { feeShareTransaction }),
-      ...(FEE_SHARE && { feeShareBps: beneficiary ? FEE_SHARE.bps : 0, flatFeeLamports: flatFee.length > 0 ? FLAT_FEE_LAMPORTS : 0 }),
+      ...(FEE_SHARE && {
+        feeShareBps: beneficiary && (!tooLarge || separate) ? FEE_SHARE.bps : 0,
+        flatFeeLamports: flatFee.length > 0 && !tooLarge ? FLAT_FEE_LAMPORTS : 0,
+      }),
     };
   } finally {
     // Nothing left the server: the mint is still unknown to anyone, so it can be offered again.
@@ -1176,8 +1181,8 @@ function stats() {
     // launchKey: /launch/reserve, then prepare takes the mint and its launch key signature; feeShare: "creator" launches
     // share their creator fees with QUBIT (prepare may return a feeShareTransaction for the wallet to sign too);
     // vaultFeeShare: so do "vault" launches that fit one transaction with the split, their treasury its main shareholder.
-    // flatFee: "holders" launches pay flatFeeLamports to QUBIT; noDevBuy: prepare refuses dev buys (sharing is on).
-    features: ["submit", "quote", "launchKey", ...(FEE_SHARE ? ["feeShare", "noDevBuy"] : []), ...(FEE_SHARE && FEE_SHARE_VAULT ? ["vaultFeeShare"] : []),
+    // flatFee: "holders" launches pay flatFeeLamports to QUBIT, and so does a launch with a dev buy when the transfer fits.
+    features: ["submit", "quote", "launchKey", ...(FEE_SHARE ? ["feeShare"] : []), ...(FEE_SHARE && FEE_SHARE_VAULT ? ["vaultFeeShare"] : []),
       ...(FLAT_FEE_LAMPORTS ? ["flatFee"] : [])],
     ...(FLAT_FEE_LAMPORTS && { flatFeeLamports: FLAT_FEE_LAMPORTS }),
   };

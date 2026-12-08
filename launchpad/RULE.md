@@ -82,13 +82,12 @@ compare with the launch memo.
 A coin trades against SOL by default, or against another token pump.fun
 accepts as a quote, such as USDC or an eligible pump.fun coin like QUBIT. On a
 custom pair the launcher can set a creator fee of up to 3%. Custom pairs
-launch with holder rewards. There is no dev buy: the launcher buys in a normal
-trade after the launch.
+launch with holder rewards. A dev buy is available on SOL launches.
 
 ## Rewards
 
-QUBIT's fee rides in every launch transaction, so a coin cannot launch
-without it. Each launcher picks one of pump.fun's reward modes:
+QUBIT's fee rides in the launch transaction itself. Each launcher picks one of
+pump.fun's reward modes:
 
 - **Creator rewards** (default, SOL): the creator fees are shared, 90% to the
   launcher's wallet and 10% to QUBIT. The split is set through pump.fun's fee
@@ -106,8 +105,10 @@ without it. Each launcher picks one of pump.fun's reward modes:
   can trigger fee collection, but the vault's part can only land in the vault,
   and taking it out takes the vault's one-time hash-based key (`qubit send`).
 
-A launch too large to carry QUBIT's fee (a very long name and ticker) is
-refused; the launcher shortens them. Coins launched before these rules keep
+A launch with a dev buy has no room for the split (it would take 1405 bytes,
+past Solana's 1232): it pays the flat fee when that fits in the transaction,
+and otherwise no QUBIT fee. Any other launch too large to carry QUBIT's fee (a
+very long name and ticker) is refused; the launcher shortens them. Coins launched before these rules keep
 the terms they launched with: each coin's split is locked at launch.
 
 The launcher's wallet signs the launch transaction, so who launched each coin
